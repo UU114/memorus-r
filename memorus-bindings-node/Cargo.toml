@@ -10,7 +10,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 napi = { version = "2", default-features = false, features = ["async", "napi8", "serde-json"] }
-napi-derive = "2"
+napi-derive = "3"
 memorus-core = { path = "../memorus-core" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 serde = { version = "1", features = ["derive"] }
