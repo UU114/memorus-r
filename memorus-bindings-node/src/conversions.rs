@@ -238,7 +238,7 @@ fn memory_event_to_str(event: &MemoryEvent) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use memorus_core::memory::{AddResult, AddResultItem, MemoryEvent, SearchResult};
+    use memorus_core::memory::{AddResult, AddResultItem, HistoryEntry, MemoryEvent, SearchResult};
 
     #[test]
     fn test_parse_add_options_none() {
@@ -474,5 +474,147 @@ mod tests {
         assert_eq!(memory_event_to_str(&MemoryEvent::Update), "UPDATE");
         assert_eq!(memory_event_to_str(&MemoryEvent::Delete), "DELETE");
         assert_eq!(memory_event_to_str(&MemoryEvent::Noop), "NOOP");
+    }
+
+    #[test]
+    fn test_history_entry_to_js() {
+        let entry = HistoryEntry {
+            id: "h-1".to_string(),
+            memory_id: "m-1".to_string(),
+            old_memory: Some("old content".to_string()),
+            new_memory: Some("new content".to_string()),
+            event: MemoryEvent::Update,
+            created_at: Default::default(),
+        };
+        let js = history_entry_to_js(&entry);
+        assert_eq!(js["id"], "h-1");
+        assert_eq!(js["memoryId"], "m-1");
+        assert_eq!(js["oldMemory"], "old content");
+        assert_eq!(js["newMemory"], "new content");
+        assert_eq!(js["event"], "UPDATE");
+        assert!(js["createdAt"].as_str().is_some());
+    }
+
+    #[test]
+    fn test_history_entry_to_js_with_none_fields() {
+        let entry = HistoryEntry {
+            id: "h-2".to_string(),
+            memory_id: "m-2".to_string(),
+            old_memory: None,
+            new_memory: Some("added".to_string()),
+            event: MemoryEvent::Add,
+            created_at: Default::default(),
+        };
+        let js = history_entry_to_js(&entry);
+        assert!(js["oldMemory"].is_null());
+        assert_eq!(js["newMemory"], "added");
+        assert_eq!(js["event"], "ADD");
+    }
+
+    #[test]
+    fn test_parse_add_options_partial_fields() {
+        // Only userId provided, rest should be defaults
+        let val = json!({ "userId": "u1" });
+        let opts = parse_add_options(Some(val));
+        assert_eq!(opts.user_id.as_deref(), Some("u1"));
+        assert!(opts.agent_id.is_none());
+        assert!(opts.run_id.is_none());
+        assert!(!opts.infer);
+        assert!(opts.metadata.is_none());
+    }
+
+    #[test]
+    fn test_parse_add_options_wrong_types_ignored() {
+        // infer as string instead of bool should default to false
+        let val = json!({ "infer": "yes", "userId": 123 });
+        let opts = parse_add_options(Some(val));
+        assert!(!opts.infer);
+        // userId expects string, integer should yield None
+        assert!(opts.user_id.is_none());
+    }
+
+    #[test]
+    fn test_parse_search_options_threshold_only() {
+        let val = json!({ "threshold": 0.75 });
+        let opts = parse_search_options(Some(val));
+        assert!(opts.limit.is_none());
+        assert!((opts.threshold.unwrap() - 0.75).abs() < f64::EPSILON);
+        assert!(opts.filters.is_none());
+    }
+
+    #[test]
+    fn test_parse_filter_expression_nested_and_or() {
+        let val = json!({
+            "And": [
+                {
+                    "Or": [
+                        { "Comparison": { "field": "a", "op": "eq", "value": 1 } },
+                        { "Comparison": { "field": "b", "op": "ne", "value": 2 } }
+                    ]
+                },
+                { "Not": { "Comparison": { "field": "c", "op": "gt", "value": 3 } } }
+            ]
+        });
+        let filter = parse_filter_expression(&val).unwrap();
+        match filter {
+            FilterExpression::And(exprs) => {
+                assert_eq!(exprs.len(), 2);
+                assert!(matches!(&exprs[0], FilterExpression::Or(_)));
+                assert!(matches!(&exprs[1], FilterExpression::Not(_)));
+            }
+            _ => panic!("Expected And"),
+        }
+    }
+
+    #[test]
+    fn test_add_result_to_js_empty() {
+        let result = AddResult { results: vec![] };
+        let js = add_result_to_js(&result);
+        assert_eq!(js["results"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_add_result_to_js_multiple_items() {
+        let result = AddResult {
+            results: vec![
+                AddResultItem {
+                    id: "id-1".to_string(),
+                    memory: "mem1".to_string(),
+                    event: MemoryEvent::Add,
+                },
+                AddResultItem {
+                    id: "id-2".to_string(),
+                    memory: "mem2".to_string(),
+                    event: MemoryEvent::Update,
+                },
+                AddResultItem {
+                    id: "id-3".to_string(),
+                    memory: "mem3".to_string(),
+                    event: MemoryEvent::Noop,
+                },
+            ],
+        };
+        let js = add_result_to_js(&result);
+        let items = js["results"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["event"], "ADD");
+        assert_eq!(items[1]["event"], "UPDATE");
+        assert_eq!(items[2]["event"], "NOOP");
+    }
+
+    #[test]
+    fn test_search_result_to_js_with_metadata() {
+        let mut metadata = HashMap::new();
+        metadata.insert("source".to_string(), Value::String("test".to_string()));
+        metadata.insert("count".to_string(), json!(42));
+        let result = SearchResult {
+            id: "s-2".to_string(),
+            memory: "with meta".to_string(),
+            score: 0.8,
+            metadata,
+        };
+        let js = search_result_to_js(&result);
+        assert_eq!(js["metadata"]["source"], "test");
+        assert_eq!(js["metadata"]["count"], 42);
     }
 }

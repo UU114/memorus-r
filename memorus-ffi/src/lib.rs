@@ -683,4 +683,113 @@ mod tests {
 
         unsafe { memorus_free(handle) };
     }
+
+    #[test]
+    fn test_roundtrip_add_search_get_delete() {
+        let handle = memorus_new();
+        assert!(!handle.is_null());
+
+        // Add
+        let result = unsafe { memorus_add(handle, c"Rust ownership model".as_ptr(), ptr::null()) };
+        assert_eq!(result.error_code, MemorusErrorCode::Ok);
+        assert!(!result.id.is_null());
+        let id_cstr = unsafe { CStr::from_ptr(result.id) };
+        let id_str = id_cstr.to_str().unwrap().to_string();
+        unsafe { memorus_free_string(result.id) };
+
+        // Search
+        let search_results = unsafe { memorus_search(handle, c"ownership".as_ptr(), 10, 0.0) };
+        assert!(!search_results.is_null());
+        let sr = unsafe { &*search_results };
+        assert!(sr.count >= 1);
+        unsafe { memorus_free_search_results(search_results) };
+
+        // Get
+        let id_cstring = CString::new(id_str.clone()).unwrap();
+        let bullet = unsafe { memorus_get(handle, id_cstring.as_ptr()) };
+        assert!(!bullet.is_null());
+        let b = unsafe { &*bullet };
+        assert!(!b.content.is_null());
+        unsafe { memorus_free_bullet(bullet) };
+
+        // Update
+        let code = unsafe { memorus_update(handle, id_cstring.as_ptr(), c"updated content".as_ptr()) };
+        assert_eq!(code, MemorusErrorCode::Ok);
+
+        // Delete
+        let code = unsafe { memorus_delete(handle, id_cstring.as_ptr()) };
+        assert_eq!(code, MemorusErrorCode::Ok);
+
+        // Verify deleted - get should fail
+        let bullet = unsafe { memorus_get(handle, id_cstring.as_ptr()) };
+        assert!(bullet.is_null());
+
+        unsafe { memorus_free(handle) };
+    }
+
+    #[test]
+    fn test_add_with_user_id() {
+        let handle = memorus_new();
+        assert!(!handle.is_null());
+
+        let opts = MemorusAddOptions {
+            user_id: c"user-42".as_ptr(),
+            agent_id: ptr::null(),
+            infer: false,
+        };
+        let result = unsafe { memorus_add(handle, c"user content".as_ptr(), &opts) };
+        assert_eq!(result.error_code, MemorusErrorCode::Ok);
+        assert!(!result.id.is_null());
+        unsafe { memorus_free_string(result.id) };
+
+        let count = unsafe { memorus_count(handle) };
+        assert!(count >= 1);
+
+        unsafe { memorus_free(handle) };
+    }
+
+    #[test]
+    fn test_search_null_query() {
+        let handle = memorus_new();
+        assert!(!handle.is_null());
+        let results = unsafe { memorus_search(handle, ptr::null(), 10, 0.0) };
+        assert!(results.is_null());
+        unsafe { memorus_free(handle) };
+    }
+
+    #[test]
+    fn test_get_null_id() {
+        let handle = memorus_new();
+        assert!(!handle.is_null());
+        let bullet = unsafe { memorus_get(handle, ptr::null()) };
+        assert!(bullet.is_null());
+        unsafe { memorus_free(handle) };
+    }
+
+    #[test]
+    fn test_delete_null_id() {
+        let handle = memorus_new();
+        assert!(!handle.is_null());
+        let code = unsafe { memorus_delete(handle, ptr::null()) };
+        assert_eq!(code, MemorusErrorCode::NullPointer);
+        unsafe { memorus_free(handle) };
+    }
+
+    #[test]
+    fn test_update_null_id() {
+        let handle = memorus_new();
+        assert!(!handle.is_null());
+        let code = unsafe { memorus_update(handle, ptr::null(), c"content".as_ptr()) };
+        assert_eq!(code, MemorusErrorCode::NullPointer);
+        unsafe { memorus_free(handle) };
+    }
+
+    #[test]
+    fn test_update_null_content() {
+        let handle = memorus_new();
+        assert!(!handle.is_null());
+        let code = unsafe { memorus_update(handle, c"id".as_ptr(), ptr::null()) };
+        assert_eq!(code, MemorusErrorCode::NullPointer);
+        unsafe { memorus_free(handle) };
+    }
 }

@@ -25,3 +25,62 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::last_error_message;
+    use std::ffi::CStr;
+
+    #[test]
+    fn test_catch_panic_success() {
+        let result = catch_panic(|| 42);
+        assert_eq!(result, Some(42));
+    }
+
+    #[test]
+    fn test_catch_panic_with_str_panic() {
+        let result: Option<i32> = catch_panic(|| {
+            panic!("something went wrong");
+        });
+        assert!(result.is_none());
+
+        let ptr = last_error_message();
+        assert!(!ptr.is_null());
+        let msg = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
+        assert!(msg.contains("panic:"));
+        assert!(msg.contains("something went wrong"));
+    }
+
+    #[test]
+    fn test_catch_panic_with_string_panic() {
+        let result: Option<i32> = catch_panic(|| {
+            panic!("{}", format!("formatted error {}", 123));
+        });
+        assert!(result.is_none());
+
+        let ptr = last_error_message();
+        assert!(!ptr.is_null());
+        let msg = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
+        assert!(msg.contains("formatted error 123"));
+    }
+
+    #[test]
+    fn test_catch_panic_with_non_string_panic() {
+        let result: Option<i32> = catch_panic(|| {
+            std::panic::panic_any(42i32);
+        });
+        assert!(result.is_none());
+
+        let ptr = last_error_message();
+        assert!(!ptr.is_null());
+        let msg = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap();
+        assert!(msg.contains("unknown panic"));
+    }
+
+    #[test]
+    fn test_catch_panic_returns_complex_type() {
+        let result = catch_panic(|| vec![1, 2, 3]);
+        assert_eq!(result, Some(vec![1, 2, 3]));
+    }
+}

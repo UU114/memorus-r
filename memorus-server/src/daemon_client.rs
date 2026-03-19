@@ -268,4 +268,34 @@ mod tests {
         let client = DaemonClient::connect(Some("/tmp/nonexistent-memorus-test.sock")).await;
         assert!(!client.is_daemon_mode());
     }
+
+    #[test]
+    fn test_direct_client_is_not_daemon_mode() {
+        let client = DaemonClient::direct();
+        assert!(!client.is_daemon_mode());
+    }
+
+    #[tokio::test]
+    async fn test_direct_mode_recall_empty_query() {
+        let client = DaemonClient::direct();
+        let result = client.recall("", 0).await.unwrap();
+        assert_eq!(result, serde_json::json!({"results": []}));
+    }
+
+    #[tokio::test]
+    async fn test_direct_mode_session_register_unregister_idempotent() {
+        let client = DaemonClient::direct();
+        // Registering and unregistering the same session multiple times should succeed
+        client.session_register("sess-1").await.unwrap();
+        client.session_register("sess-1").await.unwrap();
+        client.session_unregister("sess-1").await.unwrap();
+        client.session_unregister("sess-1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_direct_mode_shutdown_idempotent() {
+        let client = DaemonClient::direct();
+        client.shutdown().await.unwrap();
+        client.shutdown().await.unwrap();
+    }
 }

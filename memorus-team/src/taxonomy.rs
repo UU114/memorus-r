@@ -873,4 +873,117 @@ mod tests {
         let t = resolver.taxonomy();
         assert_eq!(t.version, 99);
     }
+
+    // -- Additional coverage tests --
+
+    #[test]
+    fn test_cache_path_returns_some() {
+        let p = cache_path("team1");
+        assert!(p.is_some());
+        let path_str = p.unwrap().to_string_lossy().to_string();
+        assert!(path_str.contains("team1"));
+    }
+
+    #[test]
+    fn test_load_taxonomy_from_cache_missing() {
+        // A team that certainly has no cache file.
+        let result = load_taxonomy_from_cache("nonexistent_team_xyz_99999");
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_save_and_load_taxonomy_cache() {
+        let team_id = "test_save_load_cache_tmp";
+        let taxonomy = TagTaxonomy::from_presets();
+        save_taxonomy_to_cache(&taxonomy, team_id).expect("save should succeed");
+
+        let loaded = load_taxonomy_from_cache(team_id);
+        assert!(loaded.is_some());
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.categories.len(), taxonomy.categories.len());
+        assert_eq!(loaded.version, taxonomy.version);
+
+        // Cleanup
+        if let Some(p) = cache_path(team_id) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn test_load_taxonomy_from_git_fallback_missing() {
+        let tmp = tempfile::tempdir().expect("create tmpdir");
+        let result = load_taxonomy_from_git_fallback(tmp.path());
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_load_taxonomy_from_git_fallback_valid() {
+        let tmp = tempfile::tempdir().expect("create tmpdir");
+        let ace_dir = tmp.path().join(".ace");
+        std::fs::create_dir_all(&ace_dir).expect("create .ace dir");
+
+        let taxonomy = TagTaxonomy::from_presets();
+        let json = serde_json::to_string_pretty(&taxonomy).expect("serialize");
+        std::fs::write(ace_dir.join("taxonomy.json"), json).expect("write file");
+
+        let loaded = load_taxonomy_from_git_fallback(tmp.path());
+        assert!(loaded.is_some());
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.categories.len(), 4);
+    }
+
+    #[test]
+    fn test_resolver_load_falls_back_to_presets() {
+        let resolver = TaxonomyResolver::new();
+        resolver.load("nonexistent_team_xyz_99999", None);
+        let t = resolver.taxonomy();
+        // Should fall back to presets.
+        assert_eq!(t.categories.len(), 4);
+    }
+
+    #[test]
+    fn test_resolver_load_from_git_fallback() {
+        let tmp = tempfile::tempdir().expect("create tmpdir");
+        let ace_dir = tmp.path().join(".ace");
+        std::fs::create_dir_all(&ace_dir).expect("create .ace dir");
+
+        let mut taxonomy = TagTaxonomy::from_presets();
+        taxonomy.version = 42;
+        let json = serde_json::to_string_pretty(&taxonomy).expect("serialize");
+        std::fs::write(ace_dir.join("taxonomy.json"), json).expect("write file");
+
+        let resolver = TaxonomyResolver::new();
+        resolver.load("nonexistent_team_xyz_99999", Some(tmp.path()));
+        let t = resolver.taxonomy();
+        assert_eq!(t.version, 42);
+    }
+
+    #[test]
+    fn test_normalize_tags_empty() {
+        let mut t = TagTaxonomy::from_presets();
+        let result = t.normalize_tags(&[]);
+        assert!(result.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_resolver_normalize_without_embedder() {
+        let resolver = TaxonomyResolver::new();
+        let result = resolver.normalize("some-unknown-tag-xyz", None).await;
+        assert_eq!(result, "some-unknown-tag-xyz");
+    }
+
+    #[tokio::test]
+    async fn test_resolver_normalize_tags_without_embedder() {
+        let resolver = TaxonomyResolver::new();
+        let tags = vec![
+            "py".to_string(),
+            "some-unknown".to_string(),
+            "rs".to_string(),
+        ];
+        let result = resolver.normalize_tags(&tags, None).await;
+        assert_eq!(result.len(), 3);
+        assert_eq!(result[0], "python");
+        assert_eq!(result[1], "some-unknown");
+        assert_eq!(result[2], "rust");
+    }
 }

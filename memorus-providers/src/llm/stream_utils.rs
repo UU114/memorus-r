@@ -501,4 +501,104 @@ mod tests {
         assert_eq!(u.completion_tokens, 12);
         assert_eq!(u.total_tokens, 20);
     }
+
+    #[test]
+    fn test_extract_anthropic_usage_missing() {
+        assert!(extract_anthropic_usage(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn test_extract_anthropic_usage_direct_usage_key() {
+        // Anthropic message_delta has usage at top level
+        let json = serde_json::json!({
+            "usage": {
+                "input_tokens": 3,
+                "output_tokens": 7
+            }
+        });
+        let u = extract_anthropic_usage(&json).unwrap();
+        assert_eq!(u.prompt_tokens, 3);
+        assert_eq!(u.completion_tokens, 7);
+        assert_eq!(u.total_tokens, 10);
+    }
+
+    #[test]
+    fn test_extract_gemini_usage_missing() {
+        assert!(extract_gemini_usage(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn test_extract_openai_usage_partial_fields() {
+        // Missing some fields should default to 0
+        let json = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 5
+            }
+        });
+        let u = extract_openai_usage(&json).unwrap();
+        assert_eq!(u.prompt_tokens, 5);
+        assert_eq!(u.completion_tokens, 0);
+        assert_eq!(u.total_tokens, 0);
+    }
+
+    #[test]
+    fn test_map_openai_finish_reason_unknown() {
+        assert_eq!(
+            map_openai_finish_reason("something_new"),
+            FinishReason::Other("something_new".to_string())
+        );
+    }
+
+    #[test]
+    fn test_map_anthropic_finish_reason_unknown() {
+        assert_eq!(
+            map_anthropic_finish_reason("custom_reason"),
+            FinishReason::Other("custom_reason".to_string())
+        );
+    }
+
+    #[test]
+    fn test_map_gemini_finish_reason_unknown() {
+        assert_eq!(
+            map_gemini_finish_reason("BLOCKLIST"),
+            FinishReason::Other("BLOCKLIST".to_string())
+        );
+    }
+
+    #[test]
+    fn test_tool_call_accumulator_missing_id_and_name() {
+        // If no id/name deltas ever arrive, finalize uses empty defaults
+        let mut acc = ToolCallAccumulator::new();
+        acc.feed(&StreamChunk::ToolCallDelta {
+            index: 0,
+            id: None,
+            name: None,
+            arguments_delta: r#"{"x":1}"#.to_string(),
+        });
+        let calls = acc.finalize().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "");
+        assert_eq!(calls[0].name, "");
+        assert_eq!(calls[0].arguments, serde_json::json!({"x": 1}));
+    }
+
+    #[test]
+    fn test_tool_call_accumulator_sparse_indices() {
+        // Index 2 without 0 or 1 should still work (grows vec)
+        let mut acc = ToolCallAccumulator::new();
+        acc.feed(&StreamChunk::ToolCallDelta {
+            index: 2,
+            id: Some("call-sparse".to_string()),
+            name: Some("func".to_string()),
+            arguments_delta: r#"{}"#.to_string(),
+        });
+        let calls = acc.finalize().unwrap();
+        assert_eq!(calls.len(), 3);
+        // Index 0 and 1 are default (empty)
+        assert_eq!(calls[0].id, "");
+        assert_eq!(calls[0].name, "");
+        // Index 2 has the actual call
+        assert_eq!(calls[2].id, "call-sparse");
+        assert_eq!(calls[2].name, "func");
+    }
 }

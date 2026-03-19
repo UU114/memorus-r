@@ -76,3 +76,57 @@ impl From<memorus_core::error::MemoryError> for AppError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bad_request() {
+        let err = AppError::bad_request("invalid input");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+        assert_eq!(err.message, "invalid input");
+    }
+
+    #[test]
+    fn test_not_found() {
+        let err = AppError::not_found("resource missing");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert_eq!(err.message, "resource missing");
+    }
+
+    #[test]
+    fn test_internal() {
+        let err = AppError::internal("something broke");
+        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(err.message, "something broke");
+    }
+
+    #[test]
+    fn test_unauthorized() {
+        let err = AppError::unauthorized("bad token");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(err.message, "bad token");
+    }
+
+    #[test]
+    fn test_from_not_found_error() {
+        let mem_err = memorus_core::error::MemoryError::NotFound { id: "abc".to_string() };
+        let app_err: AppError = mem_err.into();
+        assert_eq!(app_err.status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn test_from_config_error() {
+        let mem_err = memorus_core::error::MemoryError::ConfigError { message: "bad config".to_string() };
+        let app_err: AppError = mem_err.into();
+        assert_eq!(app_err.status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn test_into_response() {
+        let err = AppError::bad_request("test error");
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+}

@@ -670,4 +670,96 @@ mod tests {
         let all = memory.get_all(None, None, None, None).await.unwrap();
         assert!(all.is_empty());
     }
+
+    #[test]
+    fn test_memory_sync_full_crud() {
+        let memory = Memory::default();
+
+        // Add
+        let added = memory.add("sync test content", Some("user-sync"), None, None, None, false).unwrap();
+        assert_eq!(added.results.len(), 1);
+        let id = added.results[0].id.clone();
+
+        // Get
+        let bullet = memory.get(&id).unwrap();
+        assert_eq!(bullet.content, "sync test content");
+
+        // Update
+        let updated = memory.update(&id, "updated sync content").unwrap();
+        assert_eq!(updated.memory, "updated sync content");
+
+        // Search
+        let found = memory.search("sync", Some(5), None, None).unwrap();
+        assert!(!found.is_empty());
+
+        // Get all
+        let all = memory.get_all(None, None, None, None).unwrap();
+        assert!(!all.is_empty());
+
+        // Delete
+        memory.delete(&id).unwrap();
+        let result = memory.get(&id);
+        assert!(result.is_err());
+
+        // Reset
+        memory.reset().unwrap();
+    }
+
+    #[test]
+    fn test_memory_sync_delete_all() {
+        let memory = Memory::default();
+        memory.add("a", Some("u1"), None, None, None, false).unwrap();
+        memory.add("b", Some("u1"), None, None, None, false).unwrap();
+        memory.add("c", Some("u2"), None, None, None, false).unwrap();
+
+        memory.delete_all(Some("u1"), None, None).unwrap();
+        let remaining = memory.get_all(None, None, None, None).unwrap();
+        assert_eq!(remaining.len(), 1);
+    }
+
+    #[test]
+    fn test_memory_sync_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = MemorusConfig::default();
+        config.memory.history.enabled = true;
+        config.memory.history.db_path = dir.path().join("hist.db").to_string_lossy().to_string();
+
+        let memory = Memory::new(config).unwrap();
+        let added = memory.add("hist test", None, None, None, None, false).unwrap();
+        let id = &added.results[0].id;
+
+        memory.update(id, "hist updated").unwrap();
+        let history = memory.history(id).unwrap();
+        assert_eq!(history.len(), 2);
+    }
+
+    #[test]
+    fn test_memory_sync_shutdown() {
+        let memory = Memory::default();
+        memory.add("before shutdown", None, None, None, None, false).unwrap();
+        memory.shutdown().unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_builder_with_custom_vector_store() {
+        use crate::traits::vector_store::mock::MockVectorStore;
+        let memory = AsyncMemory::builder()
+            .vector_store(Box::new(MockVectorStore::new()))
+            .build()
+            .await
+            .unwrap();
+        let added = memory.add("builder test", None, None, None, None, false).await.unwrap();
+        assert_eq!(added.results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_builder_with_config() {
+        let config = MemorusConfig::default();
+        let memory = AsyncMemory::builder()
+            .config(config)
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(memory.config().memory.vector_store.provider, "sqlite");
+    }
 }
