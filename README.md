@@ -147,6 +147,113 @@ Additional features:
 
 ---
 
+## Integrating with AI Agents
+
+memorus-r is designed to be the memory layer in an AI agent stack. There are three integration paths depending on your setup.
+
+### The core pattern
+
+Every agent integration follows the same loop:
+
+```
+User input
+   │
+   ▼
+search_memory(query) ──► recall relevant context
+   │
+   ▼
+inject into system prompt / context window
+   │
+   ▼
+LLM inference
+   │
+   ▼
+add_memory(conversation) ──► ACE Reflector extracts and stores new knowledge
+   │
+   ▼
+Response to user
+```
+
+---
+
+### Option 1: MCP Server — plug into Claude (zero code changes)
+
+Build and start the MCP server:
+```bash
+cargo build --release -p memorus-server
+./target/release/memorus-r server --mcp
+```
+
+Add to your Claude Desktop or Claude Code MCP config:
+```json
+{
+  "mcpServers": {
+    "memorus": {
+      "command": "/path/to/memorus-r",
+      "args": ["server", "--mcp"]
+    }
+  }
+}
+```
+
+Claude will automatically call `search_memory`, `add_memory`, `list_memories`, and `forget_memory` as tools — no agent code changes required.
+
+---
+
+### Option 2: REST API — connect any agent framework
+
+Start the REST server:
+```bash
+./target/release/memorus-r server --rest --port 8080
+```
+
+Wrap it as a tool function in your agent:
+```python
+import requests
+
+# Store a memory
+requests.post("http://localhost:8080/api/v1/memories", json={
+    "content": "User prefers dark mode",
+    "user_id": "user-1"
+})
+
+# Retrieve relevant context before LLM inference
+resp = requests.get("http://localhost:8080/api/v1/memories/search", params={
+    "query": "UI preferences",
+    "user_id": "user-1"
+})
+memories = resp.json()
+```
+
+Works with OpenAI function calling, LangChain tools, LlamaIndex, and any HTTP-capable framework.
+
+---
+
+### Option 3: Python bindings — embed directly in a Python agent
+
+```bash
+pip install memorus-r
+```
+
+```python
+from memorus_r import Memory
+
+memory = Memory()
+
+# Build system prompt with recalled context
+def build_system_prompt(user_id: str, query: str) -> str:
+    recalled = memory.search(query, user_id=user_id, limit=10)
+    context = "\n".join(f"- {r['memory']}" for r in recalled)
+    return f"What you know about this user:\n{context}\n\nAnswer based on the above."
+
+# Save new knowledge after each conversation
+def save_conversation(messages: list, user_id: str):
+    memory.add(messages, user_id=user_id)
+    # ACE Reflector automatically extracts facts, deduplicates, and stores
+```
+
+---
+
 ## Quick Start
 
 ### Rust
@@ -215,6 +322,53 @@ memorus-r export --format json > backup.json
 ```bash
 memorus-r server --mcp
 # Exposes: memory_add, memory_search, memory_list, memory_delete tools
+```
+
+---
+
+## Recommended Setup
+
+### Embedding models
+
+| Model | Dimensions | Size | Best for |
+|-------|-----------|------|----------|
+| `all-MiniLM-L6-v2` | 384 | ~23 MB | **Default — zero config, fast, good general quality** |
+| `BAAI/bge-small-en-v1.5` | 384 | ~33 MB | Slightly better retrieval quality, same speed |
+| `BAAI/bge-base-en-v1.5` | 768 | ~110 MB | Higher quality, higher memory use |
+
+All three run **fully local via ONNX or FastEmbed** — no API key, no network after first download. Models are cached to `~/.memorus-r/models/` automatically.
+
+```toml
+[embedding]
+provider = "fastembed"          # fully local, CPU-only
+model = "BAAI/bge-small-en-v1.5"
+
+# Or bring your own .onnx file:
+# provider = "onnx"
+# model_path = "/path/to/model.onnx"
+# embedding_dims = 384
+```
+
+### Vector store
+
+| Backend | When to use |
+|---------|-------------|
+| **SQLite** (default) | Single machine, up to ~100k memories, zero setup |
+| **Qdrant** | Production, high query volume, need filtering at scale |
+| **LanceDB** | Local but need better performance than SQLite at large scale |
+| **PGVector** | Already running PostgreSQL |
+| **FAISS** | Batch/offline workloads, no persistence needed |
+
+For most agent projects, **SQLite + FastEmbed is the right starting point** — no services to run, fully offline, and handles millions of records before performance becomes a concern.
+
+To move to Qdrant when ready:
+```bash
+docker run -p 6334:6334 qdrant/qdrant
+```
+```toml
+[vector_store]
+provider = "qdrant"
+url = "http://localhost:6334"
 ```
 
 ---

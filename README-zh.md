@@ -147,6 +147,113 @@ score = (keyword_weight × (L1+L2+L3)) + (semantic_weight × L4) + recency_boost
 
 ---
 
+## 与 AI Agent 集成
+
+memorus-r 设计为 AI agent 技术栈中的记忆层。根据你的技术栈，有三种接入方式。
+
+### 核心工作模式
+
+所有 agent 集成都遵循同一个闭环：
+
+```
+用户输入
+   │
+   ▼
+search_memory(query) ──► 召回相关上下文
+   │
+   ▼
+注入 system prompt / 上下文窗口
+   │
+   ▼
+LLM 推理
+   │
+   ▼
+add_memory(conversation) ──► ACE Reflector 提炼新知识并存储
+   │
+   ▼
+输出给用户
+```
+
+---
+
+### 方式一：MCP Server — 直接接入 Claude（无需改代码）
+
+编译并启动 MCP Server：
+```bash
+cargo build --release -p memorus-server
+./target/release/memorus-r server --mcp
+```
+
+在 Claude Desktop 或 Claude Code 的 MCP 配置中添加：
+```json
+{
+  "mcpServers": {
+    "memorus": {
+      "command": "/path/to/memorus-r",
+      "args": ["server", "--mcp"]
+    }
+  }
+}
+```
+
+Claude 会自动将 `search_memory`、`add_memory`、`list_memories`、`forget_memory` 作为工具调用，**无需修改任何 agent 代码**。
+
+---
+
+### 方式二：REST API — 对接任意 agent 框架
+
+启动 REST Server：
+```bash
+./target/release/memorus-r server --rest --port 8080
+```
+
+在 agent 中封装为工具函数：
+```python
+import requests
+
+# 存储记忆
+requests.post("http://localhost:8080/api/v1/memories", json={
+    "content": "用户偏好暗色主题",
+    "user_id": "user-1"
+})
+
+# LLM 推理前召回相关上下文
+resp = requests.get("http://localhost:8080/api/v1/memories/search", params={
+    "query": "界面偏好",
+    "user_id": "user-1"
+})
+memories = resp.json()
+```
+
+兼容 OpenAI function calling、LangChain tools、LlamaIndex 及任何支持 HTTP 的框架。
+
+---
+
+### 方式三：Python 绑定 — 直接嵌入 Python agent 项目
+
+```bash
+pip install memorus-r
+```
+
+```python
+from memorus_r import Memory
+
+memory = Memory()
+
+# 在推理前构建含记忆上下文的 system prompt
+def build_system_prompt(user_id: str, query: str) -> str:
+    recalled = memory.search(query, user_id=user_id, limit=10)
+    context = "\n".join(f"- {r['memory']}" for r in recalled)
+    return f"关于该用户你已知道：\n{context}\n\n请基于以上记忆回答。"
+
+# 对话结束后保存新知识
+def save_conversation(messages: list, user_id: str):
+    memory.add(messages, user_id=user_id)
+    # ACE Reflector 自动提炼事实、去重并存储
+```
+
+---
+
 ## 快速上手
 
 ### Rust
@@ -215,6 +322,53 @@ memorus-r export --format json > backup.json
 ```bash
 memorus-r server --mcp
 # 暴露工具：memory_add、memory_search、memory_list、memory_delete
+```
+
+---
+
+## 推荐配置
+
+### 嵌入模型
+
+| 模型 | 维度 | 大小 | 适用场景 |
+|------|------|------|----------|
+| `all-MiniLM-L6-v2` | 384 | ~23 MB | **默认推荐 — 零配置，速度快，通用质量好** |
+| `BAAI/bge-small-en-v1.5` | 384 | ~33 MB | 检索质量略优，速度相当 |
+| `BAAI/bge-base-en-v1.5` | 768 | ~110 MB | 更高质量，内存占用更大 |
+
+三者均通过 **ONNX 或 FastEmbed 完全本地运行** — 首次下载后无需 API Key，无需网络。模型自动缓存到 `~/.memorus-r/models/`。
+
+```toml
+[embedding]
+provider = "fastembed"          # 完全本地，仅需 CPU
+model = "BAAI/bge-small-en-v1.5"
+
+# 或使用自己的 .onnx 文件：
+# provider = "onnx"
+# model_path = "/path/to/model.onnx"
+# embedding_dims = 384
+```
+
+### 向量数据库
+
+| 后端 | 适用场景 |
+|------|----------|
+| **SQLite**（默认） | 单机部署，记忆量 10 万条以内，零配置 |
+| **Qdrant** | 生产环境，高查询量，需要大规模过滤 |
+| **LanceDB** | 本地部署但数据量大，性能优于 SQLite |
+| **PGVector** | 已有 PostgreSQL 环境 |
+| **FAISS** | 批处理/离线场景，不需要持久化 |
+
+对大多数 agent 项目来说，**SQLite + FastEmbed 是最佳起点** — 无需启动任何服务，完全离线，在性能成为瓶颈之前可支撑百万级记忆条目。
+
+需要升级到 Qdrant 时：
+```bash
+docker run -p 6334:6334 qdrant/qdrant
+```
+```toml
+[vector_store]
+provider = "qdrant"
+url = "http://localhost:6334"
 ```
 
 ---
