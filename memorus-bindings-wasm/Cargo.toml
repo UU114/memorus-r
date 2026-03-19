@@ -1,0 +1,52 @@
+[package]
+name = "memorus-bindings-wasm"
+description = "WASM bindings for Memorus AI memory engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "console",
+    "Request", "RequestInit", "Headers",
+    "Response",
+    "Window",
+    # IndexedDB features
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbObjectStoreParameters",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "IdbKeyRange",
+    "IdbIndex",
+    "IdbIndexParameters",
+    "IdbVersionChangeEvent",
+    "DomException",
+    "DomStringList",
+    "Event",
+    "EventTarget",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-wasm-bindgen = "0.6"
+getrandom = { version = "0.2", features = ["js"] }
+console_error_panic_hook = "0.1"
+uuid = { version = "1", features = ["v4", "js"] }
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

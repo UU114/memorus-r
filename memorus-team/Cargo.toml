@@ -1,0 +1,32 @@
+[package]
+name = "memorus-team"
+description = "Team Memory extension layer for Memorus"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+memorus-core = { path = "../memorus-core" }
+memorus-ace = { path = "../memorus-ace" }
+async-trait = "0.1"
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+futures = "0.3"
+sha2 = "0.10"
+dirs = "6"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "team_e2e"
+path = "tests/team_e2e.rs"
+
+[[test]]
+name = "team_advanced_e2e"
+path = "tests/team_advanced_e2e.rs"

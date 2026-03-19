@@ -1,0 +1,29 @@
+[package]
+name = "memorus-server"
+description = "REST API, MCP Server, and Daemon process for Memorus"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+memorus-core = { path = "../memorus-core" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+dirs = "6"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# REST API
+axum = "0.8"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"

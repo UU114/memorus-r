@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Memorus WASM Test Suite</title>
+    <style>
+        :root {
+            --bg: #f8f9fa;
+            --card-bg: #ffffff;
+            --text: #2c3e50;
+            --text-muted: #6c757d;
+            --primary: #3498db;
+            --primary-hover: #2980b9;
+            --success: #27ae60;
+            --danger: #e74c3c;
+            --warning: #f39c12;
+            --border: #dee2e6;
+            --console-bg: #1e1e2e;
+            --console-text: #cdd6f4;
+        }
+
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            max-width: 960px;
+            margin: 0 auto;
+            padding: 1.5rem 1rem;
+            background: var(--bg);
+            color: var(--text);
+            line-height: 1.6;
+        }
+
+        header {
+            text-align: center;
+            margin-bottom: 2rem;
+            padding-bottom: 1rem;
+            border-bottom: 2px solid var(--border);
+        }
+
+        header h1 {
+            font-size: 1.8rem;
+            font-weight: 700;
+            margin-bottom: 0.25rem;
+        }
+
+        header p {
+            color: var(--text-muted);
+            font-size: 0.95rem;
+        }
+
+        .card {
+            background: var(--card-bg);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 1.25rem;
+            margin-bottom: 1.5rem;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+        }
+
+        .card h2 {
+            font-size: 1.15rem;
+            margin-bottom: 0.75rem;
+            padding-bottom: 0.5rem;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .btn-row {
+            display: flex;
+            gap: 0.5rem;
+            flex-wrap: wrap;
+            margin-bottom: 0.75rem;
+        }
+
+        button {
+            background: var(--primary);
+            color: #fff;
+            border: none;
+            padding: 0.5rem 1.25rem;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 0.9rem;
+            font-weight: 500;
+            transition: background 0.15s;
+        }
+
+        button:hover { background: var(--primary-hover); }
+        button:disabled { opacity: 0.5; cursor: not-allowed; }
+        button.secondary { background: #6c757d; }
+        button.secondary:hover { background: #5a6268; }
+        button.success { background: var(--success); }
+        button.success:hover { background: #219a52; }
+
+        .console {
+            background: var(--console-bg);
+            color: var(--console-text);
+            padding: 1rem;
+            border-radius: 6px;
+            font-family: 'Cascadia Code', 'Fira Code', 'Consolas', monospace;
+            font-size: 0.85rem;
+            white-space: pre-wrap;
+            min-height: 150px;
+            max-height: 400px;
+            overflow-y: auto;
+        }
+
+        .console .pass { color: #a6e3a1; }
+        .console .fail { color: #f38ba8; }
+        .console .info { color: #89b4fa; }
+        .console .warn { color: #f9e2af; }
+        .console .metric { color: #cba6f7; }
+
+        /* Stats bar */
+        .stats-bar {
+            display: flex;
+            gap: 1.5rem;
+            margin-bottom: 0.75rem;
+            font-size: 0.9rem;
+        }
+
+        .stat { display: flex; align-items: center; gap: 0.35rem; }
+        .stat-dot {
+            width: 10px; height: 10px;
+            border-radius: 50%;
+            display: inline-block;
+        }
+        .stat-dot.green { background: var(--success); }
+        .stat-dot.red { background: var(--danger); }
+        .stat-dot.blue { background: var(--primary); }
+
+        /* Demo section */
+        .demo-form {
+            display: flex;
+            gap: 0.5rem;
+            margin-bottom: 0.75rem;
+        }
+
+        .demo-form input,
+        .demo-form textarea {
+            flex: 1;
+            padding: 0.5rem 0.75rem;
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            font-size: 0.9rem;
+            font-family: inherit;
+        }
+
+        .demo-form input:focus,
+        .demo-form textarea:focus {
+            outline: none;
+            border-color: var(--primary);
+            box-shadow: 0 0 0 2px rgba(52, 152, 219, 0.15);
+        }
+
+        .results-list {
+            list-style: none;
+            padding: 0;
+        }
+
+        .results-list li {
+            padding: 0.5rem 0.75rem;
+            border: 1px solid var(--border);
+            border-radius: 4px;
+            margin-bottom: 0.35rem;
+            font-size: 0.9rem;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .results-list .score {
+            font-weight: 600;
+            color: var(--primary);
+            font-size: 0.85rem;
+            white-space: nowrap;
+            margin-left: 0.75rem;
+        }
+
+        .perf-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 0.85rem;
+        }
+
+        .perf-table th,
+        .perf-table td {
+            padding: 0.4rem 0.75rem;
+            text-align: left;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .perf-table th {
+            font-weight: 600;
+            background: var(--bg);
+        }
+
+        .perf-table td:nth-child(2),
+        .perf-table td:nth-child(3) {
+            text-align: right;
+            font-family: 'Consolas', monospace;
+        }
+
+        .hidden { display: none; }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>Memorus WASM Test Suite</h1>
+        <p>Browser-based integration tests, benchmarks, and interactive demo</p>
+    </header>
+
+    <!-- CRUD Test Suite -->
+    <div class="card">
+        <h2>CRUD Tests</h2>
+        <div class="btn-row">
+            <button id="runCrudBtn" onclick="runCrudTests()">Run CRUD Tests</button>
+            <button class="secondary" onclick="clearConsole('crudOutput')">Clear</button>
+        </div>
+        <div class="stats-bar" id="crudStats">
+            <div class="stat"><span class="stat-dot green"></span> Passed: <strong id="crudPassed">0</strong></div>
+            <div class="stat"><span class="stat-dot red"></span> Failed: <strong id="crudFailed">0</strong></div>
+            <div class="stat"><span class="stat-dot blue"></span> Total: <strong id="crudTotal">0</strong></div>
+        </div>
+        <div class="console" id="crudOutput">Ready to run CRUD tests...
+</div>
+    </div>
+
+    <!-- Benchmark Suite -->
+    <div class="card">
+        <h2>Performance Benchmarks</h2>
+        <div class="btn-row">
+            <button id="runBenchBtn" onclick="runBenchmarks()">Run Benchmarks</button>
+            <button class="secondary" onclick="clearConsole('benchOutput')">Clear</button>
+        </div>
+        <table class="perf-table hidden" id="perfTable">
+            <thead>
+                <tr><th>Benchmark</th><th>Total (ms)</th><th>Per Op (ms)</th></tr>
+            </thead>
+            <tbody id="perfTableBody"></tbody>
+        </table>
+        <div class="console" id="benchOutput">Ready to run benchmarks...
+</div>
+    </div>
+
+    <!-- Interactive Demo -->
+    <div class="card">
+        <h2>Interactive Demo</h2>
+        <p style="margin-bottom:0.75rem; color:var(--text-muted); font-size:0.9rem;">
+            Add knowledge entries and search them with semantic similarity.
+        </p>
+
+        <div class="demo-form">
+            <input type="text" id="demoAddInput" placeholder="Enter knowledge to store..." />
+            <button class="success" onclick="demoAdd()">Add</button>
+        </div>
+
+        <div class="demo-form">
+            <input type="text" id="demoSearchInput" placeholder="Search your memories..." />
+            <button onclick="demoSearch()">Search</button>
+        </div>
+
+        <div class="btn-row" style="margin-top:0.5rem;">
+            <button class="secondary" onclick="demoShowAll()">Show All</button>
+            <button class="secondary" onclick="demoReset()">Reset</button>
+            <span id="demoCount" style="align-self:center; font-size:0.9rem; color:var(--text-muted);">Entries: 0</span>
+        </div>
+
+        <ul class="results-list" id="demoResults"></ul>
+    </div>
+
+    <script type="module" src="./index.js"></script>
+</body>
+</html>

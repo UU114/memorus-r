@@ -1,0 +1,5 @@
+module CMemorus {
+    header "../../include/memorus_r.h"
+    link "memorus_ffi"
+    export *
+}

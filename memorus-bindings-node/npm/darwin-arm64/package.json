@@ -1,0 +1,14 @@
+{
+  "name": "@memorus-r/darwin-arm64",
+  "version": "0.1.0",
+  "description": "memorus-r native binding for macOS ARM64 (Apple Silicon)",
+  "os": ["darwin"],
+  "cpu": ["arm64"],
+  "main": "memorus-r.darwin-arm64.node",
+  "files": ["memorus-r.darwin-arm64.node"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/memorus/memorus-r"
+  }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "memorus-r"
+description = "Root re-export crate aggregating all Memorus components"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+memorus-team = { path = "../memorus-team", optional = true }
+
+[features]
+default = ["history-sqlite"]
+history-sqlite = ["memorus-core/history-sqlite"]
+team = ["dep:memorus-team"]
+
+[dev-dependencies]
+memorus-core = { path = "../memorus-core" }
+memorus-ace = { path = "../memorus-ace" }
+memorus-providers = { path = "../memorus-providers" }
+tokio = { workspace = true, features = ["full", "test-util"] }
+chrono.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+
+[[test]]
+name = "e2e_pipeline"
+path = "tests/e2e_pipeline.rs"

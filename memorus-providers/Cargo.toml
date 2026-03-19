@@ -1,0 +1,95 @@
+[package]
+name = "memorus-providers"
+description = "VectorStore, LLM, and Embedder provider implementations for Memorus"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+memorus-core = { path = "../memorus-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+async-trait = "0.1"
+uuid = { workspace = true }
+tokio = { workspace = true }
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+r2d2 = { version = "0.8", optional = true }
+r2d2_sqlite = { version = "0.25", optional = true }
+reqwest = { version = "0.12", features = ["json", "stream"], optional = true }
+futures-core = { version = "0.3", optional = true }
+tokio-stream = { version = "0.1", optional = true }
+pin-project-lite = { version = "0.2", optional = true }
+fastembed = { version = "5", optional = true }
+ort = { version = "2.0.0-rc", optional = true }
+tokenizers = { version = "0.21", optional = true }
+sha2 = { version = "0.10", optional = true }
+dirs = { version = "6", optional = true }
+ndarray = { version = "0.16", optional = true }
+qdrant-client = { version = "1", optional = true }
+sqlx = { version = "0.8", features = ["runtime-tokio", "json"], optional = true }
+aws-sigv4 = { version = "1", optional = true }
+aws-credential-types = { version = "1", optional = true }
+mongodb = { version = "3", optional = true }
+redis = { version = "0.27", optional = true, features = ["aio", "tokio-comp", "connection-manager"] }
+bincode = { version = "1", optional = true }
+scylla = { version = "1.5", optional = true }
+neo4rs = { version = "0.8", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["rt", "macros", "net", "io-util"] }
+criterion = { version = "0.5", features = ["async_tokio"] }
+rand = "0.8"
+
+[[bench]]
+name = "vector_store_bench"
+harness = false
+
+[features]
+default = ["sqlite", "openai-compatible"]
+sqlite = ["rusqlite", "r2d2", "r2d2_sqlite"]
+openai-compatible = ["reqwest", "futures-core", "tokio-stream", "pin-project-lite"]
+chroma = ["reqwest"]
+pinecone = ["reqwest"]
+weaviate = ["reqwest"]
+qdrant = ["qdrant-client"]
+milvus = ["reqwest"]
+elasticsearch = ["reqwest"]
+opensearch = ["reqwest"]
+anthropic = ["reqwest", "futures-core", "tokio-stream", "pin-project-lite"]
+google-gemini = ["reqwest", "futures-core", "tokio-stream", "pin-project-lite"]
+azure-openai = ["reqwest", "futures-core", "tokio-stream", "pin-project-lite"]
+aws-bedrock = ["reqwest", "futures-core", "tokio-stream", "pin-project-lite", "dep:aws-sigv4", "dep:aws-credential-types"]
+pgvector = ["sqlx/postgres"]
+azure-mysql = ["sqlx/mysql"]
+fastembed = ["dep:fastembed"]
+onnx = ["dep:ort"]
+onnx-embedding = ["dep:ort", "dep:tokenizers", "dep:sha2", "dep:dirs", "dep:ndarray", "reqwest"]
+gemini-embedding = ["reqwest"]
+vertex-ai-embedding = ["reqwest"]
+bedrock-embedding = ["reqwest", "dep:aws-sigv4", "dep:aws-credential-types"]
+huggingface-embedding = ["reqwest"]
+cohere-reranker = ["reqwest"]
+onnx-reranker = ["dep:ort", "dep:tokenizers", "dep:ndarray"]
+llm-reranker = []
+mongodb = ["dep:mongodb", "futures-core", "tokio-stream"]
+redis = ["dep:redis"]
+valkey = ["dep:redis"]
+supabase = ["reqwest"]
+azure-ai-search = ["reqwest"]
+databricks = ["reqwest"]
+upstash = ["reqwest"]
+neptune = ["reqwest", "dep:aws-sigv4", "dep:aws-credential-types"]
+vertex-ai = ["reqwest"]
+baidu = ["reqwest"]
+s3-vectors = ["reqwest", "dep:aws-sigv4", "dep:aws-credential-types"]
+faiss = ["dep:bincode"]
+lancedb = ["dep:bincode"]
+hnsw = ["dep:bincode"]
+cassandra = ["dep:scylla"]
+neo4j = ["dep:neo4rs"]
+memgraph = ["dep:neo4rs"]
+neptune-graph = ["reqwest", "dep:aws-sigv4", "dep:aws-credential-types"]
+kuzu = ["dep:bincode"]

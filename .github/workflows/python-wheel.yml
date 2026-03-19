@@ -1,0 +1,59 @@
+name: Python Wheels
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build wheel (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            manylinux: "2_17"
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          working-directory: memorus-bindings-python
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+
+      - name: Install and test wheel (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: |
+          pip install memorus-bindings-python/dist/*.whl
+          python -c "from memorus_r import Memory, AsyncMemory; m = Memory(); print('Smoke test passed')"
+
+      - name: Install and test wheel (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          pip install memorus-bindings-python/dist/*.whl
+          python -c "from memorus_r import Memory, AsyncMemory; m = Memory(); print('Smoke test passed')"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}
+          path: memorus-bindings-python/dist/*.whl

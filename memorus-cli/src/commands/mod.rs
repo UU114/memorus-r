@@ -1,0 +1,59 @@
+//! Subcommand implementations for the memorus-r CLI.
+
+pub mod completions;
+pub mod conflicts;
+pub mod export;
+pub mod forget;
+pub mod import_cmd;
+pub mod learn;
+pub mod list;
+pub mod search;
+pub mod status;
+pub mod sweep;
+#[cfg(feature = "team")]
+pub mod team;
+
+use crate::Commands;
+#[cfg(feature = "team")]
+use crate::TeamCommand;
+use memorus_core::config::MemorusConfig;
+
+/// Route a parsed CLI command to its handler.
+pub async fn dispatch(cmd: &Commands, _config: &MemorusConfig) -> anyhow::Result<()> {
+    match cmd {
+        Commands::Status => status::run().await,
+        Commands::Search {
+            query,
+            limit,
+            threshold,
+            tags,
+        } => search::run(query, *limit, *threshold, tags.as_deref()).await,
+        Commands::Learn {
+            content,
+            tags,
+            user_id,
+        } => learn::run(content, tags.as_deref(), user_id.as_deref()).await,
+        Commands::List {
+            limit,
+            offset,
+            sort,
+        } => list::run(*limit, *offset, sort).await,
+        Commands::Forget { id, force } => forget::run(id, *force).await,
+        Commands::Sweep => sweep::run().await,
+        Commands::Conflicts => conflicts::run().await,
+        Commands::Completions { shell } => completions::run(*shell),
+        Commands::Export(args) => export::run(args).await,
+        Commands::Import(args) => import_cmd::run(args).await,
+        #[cfg(feature = "team")]
+        Commands::Team { command } => match command {
+            TeamCommand::Status { json } => team::run_status(*json).await,
+            TeamCommand::Sync { json } => team::run_sync(*json).await,
+            TeamCommand::Nominate {
+                hash,
+                query,
+                top,
+                json,
+            } => team::run_nominate(hash.as_deref(), query.as_deref(), *top, *json).await,
+        },
+    }
+}

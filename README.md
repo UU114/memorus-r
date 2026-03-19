@@ -1,0 +1,351 @@
+# memorus-r
+
+> High-performance AI memory engine built in Rust — with ACE Intelligence, 28+ vector backends, and multi-language bindings.
+
+[![CI](https://github.com/memorus/memorus-r/actions/workflows/ci.yml/badge.svg)](https://github.com/memorus/memorus-r/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/memorus-r.svg)](https://crates.io/crates/memorus-r)
+[![PyPI](https://img.shields.io/pypi/v/memorus-r.svg)](https://pypi.org/project/memorus-r/)
+[![npm](https://img.shields.io/npm/v/memorus-r.svg)](https://www.npmjs.com/package/memorus-r)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+---
+
+## What is memorus-r?
+
+memorus-r is a production-grade **persistent memory layer for AI agents**, built around two core systems: **ACE** (automatic knowledge extraction, semantic deduplication, decay lifecycle, and 4-layer hybrid retrieval) and **Team Memory** (federated, governed knowledge sharing across agents and users).
+
+It lets you add, retrieve, and manage long-term knowledge across conversations — without prompt bloat, without re-summarizing every session, and without locking into a single vector database or LLM provider.
+
+---
+
+## What can it do?
+
+### Store and retrieve conversation-level knowledge
+Feed raw conversation messages; memorus-r automatically extracts the meaningful facts, preferences, and patterns. No manual parsing.
+
+```rust
+let messages = vec![
+    Message::user("I always use dark mode and prefer Rust over Python"),
+];
+memory.add(&messages, "user-1", None, None)?;
+
+let results = memory.search("coding preferences", "user-1", None)?;
+// → ["prefers dark mode", "prefers Rust over Python"]
+```
+
+### Scope memory across individuals, sessions, agents, and teams
+Memory can be scoped to a user, agent, team, or globally shared. Team memory supports federation — multiple agents or users can contribute to a shared knowledge pool with access governance.
+
+### Survive backend migrations
+Swap from SQLite to Qdrant to Pinecone without changing application code. All 28+ backends implement the same trait; configuration is a one-line change.
+
+### Deploy anywhere
+Single binary CLI, REST API, MCP Server for Claude/LLM toolchains, Python/Node.js/WASM bindings. Zero external dependencies for the default SQLite mode.
+
+---
+
+## The ACE Intelligence Engine
+
+ACE (Adaptive Cognitive Engine) is what separates memorus-r from a simple vector store wrapper. It is a four-component intelligence layer that runs on top of any storage backend.
+
+### Reflector — Automatic Knowledge Extraction
+
+**What it does:** Converts raw conversation turns into structured, concise memory bullets. You don't write memories manually — the Reflector reads messages and distills what's worth keeping.
+
+**How it works — 4-stage pipeline:**
+
+| Stage | Name | Description |
+|-------|------|-------------|
+| 1 | Detect | Rule-based pattern matching (preferences, facts, corrections, code snippets, decisions) |
+| 2 | Score | Instructivity scoring — filters out noise, small talk, and filler content |
+| 3 | Privacy | PII/secret scrubbing before any data is stored or sent to an LLM |
+| 4 | Distill | Compress candidates into clean, canonical bullet form |
+
+**Three operating modes:**
+- `Rules` — fully local, zero LLM calls, deterministic, fast
+- `Llm` — LLM-powered extraction for complex or ambiguous content
+- `Hybrid` — rules first, LLM fills gaps rules missed (default recommended)
+
+The Reflector is configurable at every stage: score thresholds, max bullet length, code line limits, custom privacy patterns, LLM timeout.
+
+---
+
+### Curator — Semantic Deduplication & Conflict Detection
+
+**What it does:** Before writing a new memory bullet, the Curator compares it against everything already stored. It decides whether to **add** (genuinely new), **merge** (update existing), or **skip** (redundant).
+
+**How it works:**
+- Cosine similarity on embeddings (primary)
+- Jaccard token overlap (fallback when embeddings are unavailable)
+- Configurable `dedup_threshold` (default 0.80) and `skip_threshold` (default 0.95)
+- Conflict detection for semantically related but contradictory bullets (e.g., "prefers Python" vs. "prefers Rust")
+
+**Why it matters:** Without a Curator, long-running agents accumulate thousands of near-duplicate memories. The Curator keeps the knowledge base lean and consistent.
+
+---
+
+### Decay — Ebbinghaus Forgetting Curve
+
+**What it does:** Applies a biologically-inspired forgetting model to every memory bullet. Old, unused memories lose weight over time and are eventually archived. Frequently-recalled memories become permanent.
+
+**Parameters (all configurable):**
+
+| Parameter | Default | Meaning |
+|-----------|---------|---------|
+| `half_life` | 30 days | Weight halves every N days without recall |
+| `boost_factor` | 0.1 | Weight multiplier per recall event |
+| `protection_days` | 7 days | New bullets stay at full weight for N days |
+| `permanent_threshold` | 15 recalls | Recalled this many times → never decays |
+| `archive_threshold` | 0.02 | Below this weight → bullet is archived |
+
+**Why it matters:** Without decay, memory grows unboundedly. With decay, the active memory pool stays focused on what's actually relevant to the user's current context — mimicking how human long-term memory prioritizes by recency and frequency.
+
+---
+
+### Generator — 4-Layer Hybrid Retrieval
+
+**What it does:** Runs a multi-strategy search over stored bullets, combining four complementary scoring layers to rank results by relevance.
+
+**The four layers:**
+
+| Layer | Method | Strength |
+|-------|--------|----------|
+| L1 | Exact keyword match | High precision for known terms |
+| L2 | Fuzzy/stem match | Handles typos and word variants |
+| L3 | Metadata match | Tag, scope, recency, entity filters |
+| L4 | Semantic similarity | Catches meaning, not just words |
+
+**Final score formula:**
+```
+score = (keyword_weight × (L1+L2+L3)) + (semantic_weight × L4) + recency_boost + decay_weight
+```
+
+Additional features:
+- **Token budget** — cap total output size for LLM context window management
+- **Scope isolation** — restrict search to user/agent/team scope while always including Global
+- **Configurable weights** — tune the keyword/semantic balance per use case (default 0.6/0.4)
+
+**Why it matters:** Pure vector search misses exact-match queries. Pure keyword search misses paraphrase. The 4-layer hybrid consistently outperforms either approach alone — especially for short queries or domain-specific terminology.
+
+---
+
+## Advantages over alternatives
+
+| | memorus-r | mem0 (Python) | LangChain Memory | Roll your own |
+|---|---|---|---|---|
+| Language | Rust (fast, safe) | Python | Python | Any |
+| Storage backends | 28+ | ~5 | ~3 | 1 |
+| Auto knowledge extraction | ACE Reflector | Basic LLM summary | Manual | Manual |
+| Deduplication | ACE Curator (semantic) | None | None | Manual |
+| Memory decay | ACE Decay (Ebbinghaus) | None | None | Manual |
+| Hybrid retrieval | 4-layer (L1+L2+L3+L4) | Semantic only | Semantic only | Manual |
+| Team/federated memory | Yes | No | No | Manual |
+| Privacy scrubbing | Built-in (Stage 3) | None | None | Manual |
+| Zero-config default | SQLite, no services | Requires API keys | Requires config | — |
+| Multi-language | Rust, Python, Node.js, WASM, C FFI | Python only | Python only | — |
+| MCP Server | Yes | No | No | — |
+
+---
+
+## Quick Start
+
+### Rust
+```rust
+use memorus_core::prelude::*;
+
+let memory = Memory::new(Default::default())?;
+
+// Add — Reflector automatically extracts knowledge from messages
+let messages = vec![
+    Message::user("I prefer dark mode in all my editors"),
+    Message::user("My team uses Rust for all systems code"),
+];
+memory.add(&messages, "user-1", None, None)?;
+
+// Search — Generator runs 4-layer hybrid retrieval
+let results = memory.search("editor preferences", "user-1", None)?;
+for r in &results {
+    println!("{:.2}  {}", r.score, r.memory);
+}
+```
+
+### Python
+```python
+from memorus_r import Memory
+
+memory = Memory()
+memory.add([
+    {"role": "user", "content": "I prefer dark mode"},
+    {"role": "user", "content": "Always use type hints in Python"},
+], user_id="user-1")
+
+results = memory.search("coding preferences", user_id="user-1")
+for r in results:
+    print(f"{r.score:.2f}  {r.memory}")
+```
+
+### Node.js
+```javascript
+const { Memory } = require('memorus-r');
+
+const memory = new Memory();
+await memory.add([
+  { role: 'user', content: 'I prefer dark mode' }
+], 'user-1');
+
+const results = await memory.search('editor preferences', 'user-1');
+```
+
+### CLI
+```bash
+# Add a memory
+memorus-r add "I prefer dark mode in all editors" --user user-1
+
+# Search
+memorus-r search "editor preferences" --user user-1
+
+# List all memories for a user
+memorus-r list --user user-1
+
+# Export
+memorus-r export --format json > backup.json
+```
+
+### MCP Server (for Claude and other LLM toolchains)
+```bash
+memorus-r server --mcp
+# Exposes: memory_add, memory_search, memory_list, memory_delete tools
+```
+
+---
+
+## Configuration
+
+Zero config by default (SQLite, local embeddings). Override in `~/.memorus-r/config.toml`:
+
+```toml
+[vector_store]
+provider = "qdrant"
+url = "http://localhost:6334"
+
+[llm]
+provider = "openai"
+api_key = "${OPENAI_API_KEY}"
+model = "gpt-4o-mini"
+
+[embedding]
+provider = "openai"
+api_key = "${OPENAI_API_KEY}"
+model = "text-embedding-3-small"
+
+[ace.reflector]
+mode = "hybrid"           # "rules" | "llm" | "hybrid"
+score_threshold = 30
+max_content_len = 500
+
+[ace.decay]
+half_life = 30.0
+permanent_threshold = 15
+
+[ace.curator]
+dedup_threshold = 0.80
+skip_threshold = 0.95
+```
+
+---
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────┐
+│                  Language Bindings                   │
+│     Python  │  Node.js  │  WASM  │  C FFI  │  CLI  │
+├─────────────────────────────────────────────────────┤
+│              REST API  │  MCP Server                 │
+├─────────────────────────────────────────────────────┤
+│                   Core Engine                        │
+│                                                      │
+│   Memory ◄──────────────────────► ACE Engine        │
+│                                   ┌──────────────┐   │
+│   .add(messages)  ────────────►   │  Reflector   │   │
+│                                   │  (4-stage)   │   │
+│                              ┌──► │  Curator     │   │
+│                              │    │  (dedup)     │   │
+│                              │    │  Decay       │   │
+│   .search(query)  ◄──────────┘    │  (lifecycle) │   │
+│                                   │  Generator   │   │
+│                                   │  (4-layer)   │   │
+│                                   └──────────────┘   │
+├─────────────────────────────────────────────────────┤
+│              Provider Layer (Traits)                 │
+│   VectorStore  │  LLM  │  Embedder  │  GraphStore   │
+│                │       │  Reranker  │               │
+├─────────────────────────────────────────────────────┤
+│   28+ Vector  │  17+ LLM  │  12+ Embed  │  4 Graph │
+│   5 Reranker                                        │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
+## Supported Backends
+
+<details>
+<summary>Vector Stores (28+)</summary>
+
+| Backend | Feature Flag | Type |
+|---------|-------------|------|
+| SQLite | `sqlite` (default) | Local |
+| FAISS | `faiss` | Local |
+| LanceDB | `lancedb` | Local |
+| HNSW | `hnsw` | Local |
+| Qdrant | `qdrant` | Self-hosted |
+| ChromaDB | `chroma` | Self-hosted |
+| Milvus | `milvus` | Self-hosted |
+| Weaviate | `weaviate` | Self-hosted |
+| PGVector | `pgvector` | Self-hosted |
+| Elasticsearch | `elasticsearch` | Self-hosted |
+| OpenSearch | `opensearch` | Self-hosted |
+| MongoDB | `mongodb` | Self-hosted |
+| Redis | `redis` | Self-hosted |
+| Cassandra | `cassandra` | Self-hosted |
+| Pinecone | `pinecone` | Cloud |
+| Supabase | `supabase` | Cloud |
+| Azure AI Search | `azure-ai-search` | Cloud |
+| Azure MySQL | `azure-mysql` | Cloud |
+| Databricks | `databricks` | Cloud |
+| Upstash | `upstash` | Cloud |
+| Neptune | `neptune` | Cloud |
+| Vertex AI | `vertex-ai` | Cloud |
+| Baidu | `baidu` | Cloud |
+| S3 Vectors | `s3-vectors` | Cloud |
+| Neo4j (graph) | `neo4j` | Self-hosted |
+| Memgraph (graph) | `memgraph` | Self-hosted |
+| Neptune (graph) | `neptune-graph` | Cloud |
+| Kuzu (graph) | `kuzu` | Embedded |
+
+</details>
+
+<details>
+<summary>LLM Providers (17+)</summary>
+
+OpenAI, Anthropic (Claude), Google Gemini, Azure OpenAI, AWS Bedrock, Ollama, Groq, Mistral, Cohere, Together AI, Fireworks AI, DeepSeek, xAI Grok, Perplexity, HuggingFace Inference, LM Studio, OpenRouter
+
+</details>
+
+<details>
+<summary>Embedding Providers (12+)</summary>
+
+OpenAI, Google Gemini, Vertex AI, AWS Bedrock, HuggingFace, FastEmbed, ONNX (fully local), Cohere, Jina, Voyage, Nomic, Mistral
+
+</details>
+
+---
+
+## License
+
+MIT
+
+## Contributing
+
+Contributions welcome. Open an issue first to discuss the change.

@@ -1,0 +1,142 @@
+name: WASM Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "memorus-bindings-wasm/**"
+      - ".github/workflows/wasm-test.yml"
+  pull_request:
+    paths:
+      - "memorus-bindings-wasm/**"
+      - ".github/workflows/wasm-test.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  # -------------------------------------------------------------------
+  # Browser test matrix: Chrome + Firefox headless
+  # -------------------------------------------------------------------
+  browser-tests:
+    name: "Browser Tests (${{ matrix.browser }})"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chrome, firefox]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: wasm-test-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: wasm-test-${{ runner.os }}-
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Run wasm-pack tests (headless ${{ matrix.browser }})
+        run: wasm-pack test --headless --${{ matrix.browser }} memorus-bindings-wasm
+
+  # -------------------------------------------------------------------
+  # WASM binary size check
+  # -------------------------------------------------------------------
+  size-check:
+    name: "WASM Size Check"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: wasm-size-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: wasm-size-${{ runner.os }}-
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Build release WASM
+        run: wasm-pack build --release --target web memorus-bindings-wasm
+
+      - name: Check WASM binary size
+        run: |
+          WASM_FILE=$(find memorus-bindings-wasm/pkg -name "*.wasm" -type f | head -1)
+          if [ -z "$WASM_FILE" ]; then
+            echo "ERROR: No .wasm file found in pkg/"
+            exit 1
+          fi
+
+          RAW_SIZE=$(stat -c%s "$WASM_FILE")
+          GZIP_SIZE=$(gzip -c "$WASM_FILE" | wc -c)
+
+          RAW_KB=$((RAW_SIZE / 1024))
+          GZIP_KB=$((GZIP_SIZE / 1024))
+
+          echo "WASM file: $WASM_FILE"
+          echo "Raw size:  ${RAW_KB} KB (${RAW_SIZE} bytes)"
+          echo "Gzip size: ${GZIP_KB} KB (${GZIP_SIZE} bytes)"
+
+          # Thresholds: 5 MB raw, 2 MB gzip
+          MAX_RAW=$((5 * 1024 * 1024))
+          MAX_GZIP=$((2 * 1024 * 1024))
+
+          if [ "$RAW_SIZE" -gt "$MAX_RAW" ]; then
+            echo "FAIL: Raw WASM size (${RAW_KB} KB) exceeds 5 MB limit"
+            exit 1
+          fi
+
+          if [ "$GZIP_SIZE" -gt "$MAX_GZIP" ]; then
+            echo "FAIL: Gzip WASM size (${GZIP_KB} KB) exceeds 2 MB limit"
+            exit 1
+          fi
+
+          echo "PASS: WASM binary size within limits"
+
+  # -------------------------------------------------------------------
+  # Cargo check (compile-only validation)
+  # -------------------------------------------------------------------
+  cargo-check:
+    name: "Cargo Check"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo registry and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: wasm-check-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: wasm-check-${{ runner.os }}-
+
+      - name: Cargo check (wasm32 target)
+        run: cargo check -p memorus-bindings-wasm --target wasm32-unknown-unknown

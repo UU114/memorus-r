@@ -1,0 +1,334 @@
+//! Team-level bullet data model and governance enums.
+
+use memorus_core::models::bullet::BulletMetadata;
+use serde::{Deserialize, Serialize};
+
+// --- Enums ---
+
+/// Enforcement level for a team bullet.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub enum Enforcement {
+    #[default]
+    Suggested,
+    Recommended,
+    Mandatory,
+}
+
+/// Approval status of a team bullet.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub enum TeamBulletStatus {
+    #[default]
+    Pending,
+    Approved,
+    Rejected,
+    Superseded,
+}
+
+/// Governance tier controlling how a bullet is managed.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub enum GovernanceTier {
+    #[default]
+    L1Auto,
+    L2Review,
+    L3Admin,
+}
+
+// --- TeamBullet ---
+
+/// A team-level bullet extending BulletMetadata with governance and voting fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamBullet {
+    #[serde(flatten)]
+    pub base: BulletMetadata,
+
+    #[serde(default)]
+    pub author_id: String,
+    #[serde(default)]
+    pub enforcement: Enforcement,
+    #[serde(default)]
+    pub upvotes: u32,
+    #[serde(default)]
+    pub downvotes: u32,
+    #[serde(default)]
+    pub status: TeamBulletStatus,
+    #[serde(default)]
+    pub governance_tier: GovernanceTier,
+    #[serde(default)]
+    pub origin_id: Option<String>,
+    #[serde(default)]
+    pub context_summary: Option<String>,
+}
+
+impl TeamBullet {
+    /// Create a TeamBullet from an existing BulletMetadata.
+    pub fn from_bullet(
+        bullet: BulletMetadata,
+        author_id: String,
+        enforcement: Enforcement,
+        governance_tier: GovernanceTier,
+    ) -> Self {
+        Self {
+            base: bullet,
+            author_id,
+            enforcement,
+            upvotes: 0,
+            downvotes: 0,
+            status: TeamBulletStatus::default(),
+            governance_tier,
+            origin_id: None,
+            context_summary: None,
+        }
+    }
+
+    /// Calculate effective score based on votes and enforcement.
+    ///
+    /// Mandatory enforcement returns `f64::MAX`.
+    /// Formula: `base_score * (1 + 0.1 * upvotes - 0.15 * downvotes)` clamped to [0.1, 3.0].
+    pub fn effective_score(&self) -> f64 {
+        if self.enforcement == Enforcement::Mandatory {
+            return f64::MAX;
+        }
+        let base_score = self.base.instructivity_score as f64;
+        let modifier =
+            (1.0 + 0.1 * self.upvotes as f64 - 0.15 * self.downvotes as f64).clamp(0.1, 3.0);
+        base_score * modifier
+    }
+
+    /// Register an upvote.
+    pub fn upvote(&mut self) {
+        self.upvotes += 1;
+    }
+
+    /// Register a downvote.
+    pub fn downvote(&mut self) {
+        self.downvotes += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Helper to create a base BulletMetadata for tests.
+    fn make_base_bullet() -> BulletMetadata {
+        let mut b = BulletMetadata::new("team rule: use feature flags".to_string());
+        b.instructivity_score = 80;
+        b
+    }
+
+    #[test]
+    fn test_team_bullet_creation_and_fields() {
+        let base = make_base_bullet();
+        let id = base.id;
+        let tb = TeamBullet::from_bullet(
+            base,
+            "alice".to_string(),
+            Enforcement::Recommended,
+            GovernanceTier::L2Review,
+        );
+
+        assert_eq!(tb.base.id, id);
+        assert_eq!(tb.base.content, "team rule: use feature flags");
+        assert_eq!(tb.author_id, "alice");
+        assert_eq!(tb.enforcement, Enforcement::Recommended);
+        assert_eq!(tb.upvotes, 0);
+        assert_eq!(tb.downvotes, 0);
+        assert_eq!(tb.status, TeamBulletStatus::Pending);
+        assert_eq!(tb.governance_tier, GovernanceTier::L2Review);
+        assert!(tb.origin_id.is_none());
+        assert!(tb.context_summary.is_none());
+    }
+
+    #[test]
+    fn test_effective_score_no_votes() {
+        let base = make_base_bullet();
+        let tb = TeamBullet::from_bullet(
+            base,
+            "bob".to_string(),
+            Enforcement::Suggested,
+            GovernanceTier::L1Auto,
+        );
+        // base_score=80, modifier=1.0, result=80.0
+        let score = tb.effective_score();
+        assert!((score - 80.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_effective_score_with_upvotes() {
+        let base = make_base_bullet();
+        let mut tb = TeamBullet::from_bullet(
+            base,
+            "bob".to_string(),
+            Enforcement::Suggested,
+            GovernanceTier::L1Auto,
+        );
+        tb.upvotes = 5;
+        // modifier = 1 + 0.1*5 = 1.5, score = 80 * 1.5 = 120.0
+        let score = tb.effective_score();
+        assert!((score - 120.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_effective_score_with_downvotes() {
+        let base = make_base_bullet();
+        let mut tb = TeamBullet::from_bullet(
+            base,
+            "bob".to_string(),
+            Enforcement::Suggested,
+            GovernanceTier::L1Auto,
+        );
+        tb.downvotes = 4;
+        // modifier = 1 - 0.15*4 = 0.4, score = 80 * 0.4 = 32.0
+        let score = tb.effective_score();
+        assert!((score - 32.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_effective_score_clamped_low() {
+        let base = make_base_bullet();
+        let mut tb = TeamBullet::from_bullet(
+            base,
+            "bob".to_string(),
+            Enforcement::Suggested,
+            GovernanceTier::L1Auto,
+        );
+        // Push modifier below 0.1: 1 - 0.15*20 = -2.0 -> clamp to 0.1
+        tb.downvotes = 20;
+        let score = tb.effective_score();
+        assert!((score - 80.0 * 0.1).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_effective_score_clamped_high() {
+        let base = make_base_bullet();
+        let mut tb = TeamBullet::from_bullet(
+            base,
+            "bob".to_string(),
+            Enforcement::Suggested,
+            GovernanceTier::L1Auto,
+        );
+        // Push modifier above 3.0: 1 + 0.1*30 = 4.0 -> clamp to 3.0
+        tb.upvotes = 30;
+        let score = tb.effective_score();
+        assert!((score - 80.0 * 3.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn test_effective_score_mandatory() {
+        let base = make_base_bullet();
+        let tb = TeamBullet::from_bullet(
+            base,
+            "admin".to_string(),
+            Enforcement::Mandatory,
+            GovernanceTier::L3Admin,
+        );
+        assert_eq!(tb.effective_score(), f64::MAX);
+    }
+
+    #[test]
+    fn test_v1_json_deserialize_defaults() {
+        // A v1 BulletMetadata JSON without team fields should deserialize
+        // into TeamBullet with defaults for the new fields.
+        let json_str = r#"{
+            "id": "550e8400-e29b-41d4-a716-446655440000",
+            "content": "legacy bullet",
+            "hash": "abc123",
+            "section": "general",
+            "knowledge_type": "method",
+            "instructivity_score": 50,
+            "recall_count": 0,
+            "last_recall": null,
+            "decay_weight": 1.0,
+            "related_tools": [],
+            "related_files": [],
+            "key_entities": [],
+            "tags": [],
+            "distilled_rule": null,
+            "source_type": "interaction",
+            "scope": "global",
+            "schema_version": 1,
+            "incompatible_tags": [],
+            "metadata": {},
+            "user_id": null,
+            "agent_id": null,
+            "run_id": null,
+            "created_at": "2026-03-16T00:00:00Z",
+            "updated_at": "2026-03-16T00:00:00Z"
+        }"#;
+
+        let tb: TeamBullet = serde_json::from_str(json_str).expect("v1 deserialization");
+        assert_eq!(tb.base.content, "legacy bullet");
+        assert_eq!(tb.base.schema_version, 1);
+        // Team-specific fields should have defaults
+        assert_eq!(tb.author_id, "");
+        assert_eq!(tb.enforcement, Enforcement::Suggested);
+        assert_eq!(tb.upvotes, 0);
+        assert_eq!(tb.downvotes, 0);
+        assert_eq!(tb.status, TeamBulletStatus::Pending);
+        assert_eq!(tb.governance_tier, GovernanceTier::L1Auto);
+        assert!(tb.origin_id.is_none());
+        assert!(tb.context_summary.is_none());
+    }
+
+    #[test]
+    fn test_v2_json_roundtrip() {
+        let base = make_base_bullet();
+        let mut tb = TeamBullet::from_bullet(
+            base,
+            "carol".to_string(),
+            Enforcement::Recommended,
+            GovernanceTier::L2Review,
+        );
+        tb.upvotes = 3;
+        tb.downvotes = 1;
+        tb.status = TeamBulletStatus::Approved;
+        tb.origin_id = Some("origin-123".to_string());
+        tb.context_summary = Some("important context".to_string());
+
+        let json = serde_json::to_string(&tb).expect("serialize");
+        let deserialized: TeamBullet = serde_json::from_str(&json).expect("deserialize");
+
+        assert_eq!(deserialized.base.id, tb.base.id);
+        assert_eq!(deserialized.base.content, tb.base.content);
+        assert_eq!(deserialized.author_id, "carol");
+        assert_eq!(deserialized.enforcement, Enforcement::Recommended);
+        assert_eq!(deserialized.upvotes, 3);
+        assert_eq!(deserialized.downvotes, 1);
+        assert_eq!(deserialized.status, TeamBulletStatus::Approved);
+        assert_eq!(deserialized.governance_tier, GovernanceTier::L2Review);
+        assert_eq!(deserialized.origin_id, Some("origin-123".to_string()));
+        assert_eq!(
+            deserialized.context_summary,
+            Some("important context".to_string())
+        );
+    }
+
+    #[test]
+    fn test_enum_defaults() {
+        assert_eq!(Enforcement::default(), Enforcement::Suggested);
+        assert_eq!(TeamBulletStatus::default(), TeamBulletStatus::Pending);
+        assert_eq!(GovernanceTier::default(), GovernanceTier::L1Auto);
+    }
+
+    #[test]
+    fn test_upvote_downvote() {
+        let base = make_base_bullet();
+        let mut tb = TeamBullet::from_bullet(
+            base,
+            "dave".to_string(),
+            Enforcement::Suggested,
+            GovernanceTier::L1Auto,
+        );
+
+        assert_eq!(tb.upvotes, 0);
+        assert_eq!(tb.downvotes, 0);
+
+        tb.upvote();
+        tb.upvote();
+        tb.upvote();
+        assert_eq!(tb.upvotes, 3);
+
+        tb.downvote();
+        assert_eq!(tb.downvotes, 1);
+    }
+}

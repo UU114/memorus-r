@@ -1,0 +1,14 @@
+{
+  "name": "@memorus-r/win32-x64-msvc",
+  "version": "0.1.0",
+  "description": "memorus-r native binding for Windows x64 (MSVC)",
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "main": "memorus-r.win32-x64-msvc.node",
+  "files": ["memorus-r.win32-x64-msvc.node"],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/memorus/memorus-r"
+  }
+}

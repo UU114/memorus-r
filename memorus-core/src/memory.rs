@@ -1,0 +1,673 @@
+//! AsyncMemory / Memory: async-first facade and synchronous wrapper.
+//!
+//! This module defines the primary user-facing API for memorus-core.
+//! All CRUD operations delegate to [`MemoryCrudEngine`].
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+
+use crate::config::MemorusConfig;
+use crate::engine::MemoryCrudEngine;
+use crate::error::{MemoryError, Result};
+use crate::filter::FilterExpression;
+use crate::traits::embedder::{Embedder, MockEmbedder};
+use crate::traits::llm_provider::LlmProvider;
+use crate::traits::vector_store::mock::MockVectorStore;
+use crate::traits::vector_store::VectorStore;
+
+// ---------------------------------------------------------------------------
+// Return types
+// ---------------------------------------------------------------------------
+
+/// Result of an `add` operation, containing one entry per extracted memory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddResult {
+    pub results: Vec<AddResultItem>,
+}
+
+/// A single item within an [`AddResult`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddResultItem {
+    pub id: String,
+    pub memory: String,
+    pub event: MemoryEvent,
+}
+
+/// The kind of mutation that occurred on a memory record.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum MemoryEvent {
+    #[serde(rename = "ADD")]
+    Add,
+    #[serde(rename = "UPDATE")]
+    Update,
+    #[serde(rename = "DELETE")]
+    Delete,
+    #[serde(rename = "NOOP")]
+    Noop,
+}
+
+/// A single search hit with relevance score.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub id: String,
+    pub memory: String,
+    pub score: f64,
+    pub metadata: HashMap<String, Value>,
+}
+
+/// Result of an `update` operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateResult {
+    pub id: String,
+    pub memory: String,
+    pub event: MemoryEvent,
+}
+
+/// One entry in a memory's change history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub memory_id: String,
+    pub old_memory: Option<String>,
+    pub new_memory: Option<String>,
+    pub event: MemoryEvent,
+    pub created_at: DateTime<Utc>,
+}
+
+// ---------------------------------------------------------------------------
+// Default dimension constant
+// ---------------------------------------------------------------------------
+
+/// Default embedding dimension used by MockEmbedder when no embedder is configured.
+const DEFAULT_MOCK_DIMENSION: usize = 384;
+
+// ---------------------------------------------------------------------------
+// AsyncMemory
+// ---------------------------------------------------------------------------
+
+/// Async-first memory engine.
+///
+/// All heavy operations are `async`; use [`Memory`] for a blocking wrapper.
+/// Internally delegates all CRUD to a [`MemoryCrudEngine`].
+pub struct AsyncMemory {
+    config: MemorusConfig,
+    engine: MemoryCrudEngine,
+}
+
+impl AsyncMemory {
+    /// Create a new `AsyncMemory` with the given configuration.
+    ///
+    /// Uses MockVectorStore (in-memory) and MockEmbedder (384-dim) as defaults
+    /// when no external providers are configured. For production use with
+    /// external backends, prefer [`AsyncMemory::with_components`].
+    pub async fn new(config: MemorusConfig) -> Result<Self> {
+        // Build vector store: default to in-memory MockVectorStore
+        let vector_store: Box<dyn VectorStore> = Box::new(MockVectorStore::new());
+
+        // Build embedder: default to MockEmbedder with 384 dimensions
+        let embedder: Option<Box<dyn Embedder>> = Some(Box::new(MockEmbedder::new(
+            config
+                .memory
+                .vector_store
+                .embedding_dims
+                .unwrap_or(DEFAULT_MOCK_DIMENSION),
+        )));
+
+        // No LLM provider by default
+        let llm: Option<Box<dyn LlmProvider>> = None;
+
+        // Build history manager if enabled
+        #[cfg(feature = "history-sqlite")]
+        let history = if config.memory.history.enabled {
+            Some(crate::history::HistoryManager::new(&config.memory.history)?)
+        } else {
+            None
+        };
+
+        let engine = MemoryCrudEngine::new(
+            vector_store,
+            embedder,
+            llm,
+            #[cfg(feature = "history-sqlite")]
+            history,
+            config.memory.clone(),
+        );
+
+        // Ensure default collection exists
+        engine.ensure_collection_public().await?;
+
+        Ok(Self { config, engine })
+    }
+
+    /// Create an `AsyncMemory` with fully custom components.
+    ///
+    /// This is the primary constructor for production use where you have
+    /// pre-created VectorStore, Embedder, and LlmProvider instances.
+    pub async fn with_components(
+        config: MemorusConfig,
+        vector_store: Box<dyn VectorStore>,
+        embedder: Option<Box<dyn Embedder>>,
+        llm: Option<Box<dyn LlmProvider>>,
+        #[cfg(feature = "history-sqlite")] history: Option<crate::history::HistoryManager>,
+    ) -> Result<Self> {
+        let engine = MemoryCrudEngine::new(
+            vector_store,
+            embedder,
+            llm,
+            #[cfg(feature = "history-sqlite")]
+            history,
+            config.memory.clone(),
+        );
+
+        engine.ensure_collection_public().await?;
+
+        Ok(Self { config, engine })
+    }
+
+    /// Async version of default construction.
+    ///
+    /// Uses `MemorusConfig::default()` with MockVectorStore and MockEmbedder.
+    pub async fn default_async() -> Result<Self> {
+        Self::new(MemorusConfig::default()).await
+    }
+
+    /// Return a builder for fluent construction.
+    pub fn builder() -> AsyncMemoryBuilder {
+        AsyncMemoryBuilder::default()
+    }
+
+    /// Borrow the active configuration.
+    pub fn config(&self) -> &MemorusConfig {
+        &self.config
+    }
+
+    // -----------------------------------------------------------------------
+    // CRUD operations — delegated to MemoryCrudEngine
+    // -----------------------------------------------------------------------
+
+    /// Ingest content and extract / deduplicate memories.
+    pub async fn add(
+        &self,
+        content: &str,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+        run_id: Option<&str>,
+        metadata: Option<HashMap<String, Value>>,
+        infer: bool,
+    ) -> Result<AddResult> {
+        self.engine
+            .add(content, user_id, agent_id, run_id, metadata, infer)
+            .await
+    }
+
+    /// Semantic search across stored memories.
+    pub async fn search(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        filters: Option<FilterExpression>,
+        threshold: Option<f64>,
+    ) -> Result<Vec<SearchResult>> {
+        self.engine
+            .search(query, limit, filters.as_ref(), threshold)
+            .await
+    }
+
+    /// Retrieve a single memory by id.
+    pub async fn get(&self, id: &str) -> Result<crate::models::BulletMetadata> {
+        self.engine.get(id).await
+    }
+
+    /// List all memories matching optional scope filters.
+    pub async fn get_all(
+        &self,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+        run_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<crate::models::BulletMetadata>> {
+        self.engine.get_all(user_id, agent_id, run_id, limit).await
+    }
+
+    /// Update the textual content of a memory.
+    pub async fn update(&self, id: &str, content: &str) -> Result<UpdateResult> {
+        self.engine.update(id, content).await
+    }
+
+    /// Delete a single memory by id.
+    pub async fn delete(&self, id: &str) -> Result<()> {
+        self.engine.delete(id).await
+    }
+
+    /// Delete all memories matching optional scope filters.
+    pub async fn delete_all(
+        &self,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+        run_id: Option<&str>,
+    ) -> Result<()> {
+        self.engine.delete_all(user_id, agent_id, run_id).await
+    }
+
+    /// Return the change history for a memory.
+    pub async fn history(&self, id: &str) -> Result<Vec<HistoryEntry>> {
+        self.engine.history(id).await
+    }
+
+    /// Reset the entire memory store.
+    pub async fn reset(&self) -> Result<()> {
+        self.engine.reset().await
+    }
+
+    /// Graceful shutdown — currently a no-op; reserved for future flush/close logic.
+    pub async fn shutdown(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AsyncMemoryBuilder
+// ---------------------------------------------------------------------------
+
+/// Builder for [`AsyncMemory`] with fluent configuration.
+#[derive(Default)]
+pub struct AsyncMemoryBuilder {
+    config: Option<MemorusConfig>,
+    vector_store: Option<Box<dyn VectorStore>>,
+    embedder: Option<Box<dyn Embedder>>,
+    llm: Option<Box<dyn LlmProvider>>,
+    #[cfg(feature = "history-sqlite")]
+    history: Option<crate::history::HistoryManager>,
+}
+
+impl AsyncMemoryBuilder {
+    /// Set the configuration to use.
+    pub fn config(mut self, config: MemorusConfig) -> Self {
+        self.config = Some(config);
+        self
+    }
+
+    /// Set a custom vector store.
+    pub fn vector_store(mut self, store: Box<dyn VectorStore>) -> Self {
+        self.vector_store = Some(store);
+        self
+    }
+
+    /// Set a custom embedder.
+    pub fn embedder(mut self, embedder: Box<dyn Embedder>) -> Self {
+        self.embedder = Some(embedder);
+        self
+    }
+
+    /// Set a custom LLM provider.
+    pub fn llm(mut self, llm: Box<dyn LlmProvider>) -> Self {
+        self.llm = Some(llm);
+        self
+    }
+
+    /// Set a custom history manager.
+    #[cfg(feature = "history-sqlite")]
+    pub fn history(mut self, history: crate::history::HistoryManager) -> Self {
+        self.history = Some(history);
+        self
+    }
+
+    /// Build the [`AsyncMemory`] instance.
+    pub async fn build(self) -> Result<AsyncMemory> {
+        let config = self.config.unwrap_or_default();
+
+        if self.vector_store.is_some() || self.embedder.is_some() || self.llm.is_some() {
+            // Use provided components, falling back to defaults for missing ones
+            let vector_store = self
+                .vector_store
+                .unwrap_or_else(|| Box::new(MockVectorStore::new()));
+
+            let embedder = self.embedder.or_else(|| {
+                Some(Box::new(MockEmbedder::new(
+                    config
+                        .memory
+                        .vector_store
+                        .embedding_dims
+                        .unwrap_or(DEFAULT_MOCK_DIMENSION),
+                )) as Box<dyn Embedder>)
+            });
+
+            AsyncMemory::with_components(
+                config,
+                vector_store,
+                embedder,
+                self.llm,
+                #[cfg(feature = "history-sqlite")]
+                self.history,
+            )
+            .await
+        } else {
+            AsyncMemory::new(config).await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memory (synchronous wrapper)
+// ---------------------------------------------------------------------------
+
+/// Blocking wrapper around [`AsyncMemory`].
+///
+/// Owns a dedicated Tokio runtime so callers do not need an async context.
+pub struct Memory {
+    runtime: tokio::runtime::Runtime,
+    inner: AsyncMemory,
+}
+
+impl Memory {
+    /// Create a new synchronous `Memory` with the given configuration.
+    pub fn new(config: MemorusConfig) -> Result<Self> {
+        let runtime =
+            tokio::runtime::Runtime::new().map_err(|e| MemoryError::IoError { source: e })?;
+        let inner = runtime.block_on(AsyncMemory::new(config))?;
+        Ok(Self { runtime, inner })
+    }
+
+    /// Borrow the active configuration.
+    pub fn config(&self) -> &MemorusConfig {
+        self.inner.config()
+    }
+
+    /// Ingest content (blocking).
+    pub fn add(
+        &self,
+        content: &str,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+        run_id: Option<&str>,
+        metadata: Option<HashMap<String, Value>>,
+        infer: bool,
+    ) -> Result<AddResult> {
+        self.runtime
+            .block_on(self.inner.add(content, user_id, agent_id, run_id, metadata, infer))
+    }
+
+    /// Semantic search (blocking).
+    pub fn search(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        filters: Option<FilterExpression>,
+        threshold: Option<f64>,
+    ) -> Result<Vec<SearchResult>> {
+        self.runtime
+            .block_on(self.inner.search(query, limit, filters, threshold))
+    }
+
+    /// Get a single memory by id (blocking).
+    pub fn get(&self, id: &str) -> Result<crate::models::BulletMetadata> {
+        self.runtime.block_on(self.inner.get(id))
+    }
+
+    /// List all matching memories (blocking).
+    pub fn get_all(
+        &self,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+        run_id: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<crate::models::BulletMetadata>> {
+        self.runtime
+            .block_on(self.inner.get_all(user_id, agent_id, run_id, limit))
+    }
+
+    /// Update a memory's content (blocking).
+    pub fn update(&self, id: &str, content: &str) -> Result<UpdateResult> {
+        self.runtime.block_on(self.inner.update(id, content))
+    }
+
+    /// Delete a single memory (blocking).
+    pub fn delete(&self, id: &str) -> Result<()> {
+        self.runtime.block_on(self.inner.delete(id))
+    }
+
+    /// Delete all matching memories (blocking).
+    pub fn delete_all(
+        &self,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+        run_id: Option<&str>,
+    ) -> Result<()> {
+        self.runtime
+            .block_on(self.inner.delete_all(user_id, agent_id, run_id))
+    }
+
+    /// Return change history for a memory (blocking).
+    pub fn history(&self, id: &str) -> Result<Vec<HistoryEntry>> {
+        self.runtime.block_on(self.inner.history(id))
+    }
+
+    /// Reset the entire memory store (blocking).
+    pub fn reset(&self) -> Result<()> {
+        self.runtime.block_on(self.inner.reset())
+    }
+
+    /// Graceful shutdown, consuming the wrapper and its runtime.
+    pub fn shutdown(self) -> Result<()> {
+        self.runtime.block_on(self.inner.shutdown())
+    }
+}
+
+impl Default for Memory {
+    fn default() -> Self {
+        let runtime =
+            tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+        let inner = runtime
+            .block_on(AsyncMemory::new(MemorusConfig::default()))
+            .expect("Failed to create default Memory");
+        Self { runtime, inner }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Compile-time assertion that AsyncMemory is Send + Sync
+    fn _assert_send_sync() {
+        fn assert_send<T: Send>() {}
+        fn assert_sync<T: Sync>() {}
+        assert_send::<AsyncMemory>();
+        assert_sync::<AsyncMemory>();
+    }
+
+    #[test]
+    fn test_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<AsyncMemory>();
+    }
+
+    #[test]
+    fn test_builder_default() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let memory = rt.block_on(AsyncMemory::builder().build()).unwrap();
+        assert_eq!(memory.config().memory.vector_store.provider, "sqlite");
+    }
+
+    #[test]
+    fn test_memory_sync_new() {
+        let memory = Memory::new(MemorusConfig::default()).unwrap();
+        assert_eq!(memory.config().memory.vector_store.provider, "sqlite");
+    }
+
+    #[test]
+    fn test_memory_default() {
+        let memory = Memory::default();
+        assert_eq!(memory.config().memory.vector_store.provider, "sqlite");
+    }
+
+    #[test]
+    fn test_shutdown() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let memory = rt
+            .block_on(AsyncMemory::new(MemorusConfig::default()))
+            .unwrap();
+        rt.block_on(memory.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn test_memory_event_serde() {
+        let event = MemoryEvent::Add;
+        let json = serde_json::to_string(&event).unwrap();
+        assert_eq!(json, "\"ADD\"");
+
+        let event: MemoryEvent = serde_json::from_str("\"UPDATE\"").unwrap();
+        assert!(matches!(event, MemoryEvent::Update));
+    }
+
+    #[test]
+    fn test_search_result_serde() {
+        let result = SearchResult {
+            id: "test-id".to_string(),
+            memory: "test memory".to_string(),
+            score: 0.95,
+            metadata: HashMap::new(),
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        let deserialized: SearchResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.id, "test-id");
+        assert!((deserialized.score - 0.95).abs() < f64::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn test_default_no_panic() {
+        let _ = AsyncMemory::default_async().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_e2e_add_search_get_update_delete() {
+        let memory = AsyncMemory::default_async().await.unwrap();
+
+        // Add
+        let added = memory
+            .add("Rust uses ownership", Some("user-1"), None, None, None, false)
+            .await
+            .unwrap();
+        assert_eq!(added.results.len(), 1);
+        let mem_id = &added.results[0].id;
+
+        // Search
+        let found = memory.search("ownership", Some(5), None, None).await.unwrap();
+        assert!(!found.is_empty());
+
+        // Get (using vector store ID)
+        let bullet = memory.get(mem_id).await.unwrap();
+        assert!(bullet.content.contains("ownership"));
+
+        // Update (using vector store ID)
+        memory
+            .update(mem_id, "Rust uses ownership + borrowing")
+            .await
+            .unwrap();
+
+        // Verify update
+        let updated = memory.get(mem_id).await.unwrap();
+        assert!(updated.content.contains("borrowing"));
+
+        // Delete (using vector store ID)
+        memory.delete(mem_id).await.unwrap();
+
+        // Verify delete
+        let result = memory.get(mem_id).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_e2e_add_get_all_delete_all() {
+        let memory = AsyncMemory::default_async().await.unwrap();
+
+        // Add multiple memories
+        memory
+            .add("Fact one", Some("user-1"), None, None, None, false)
+            .await
+            .unwrap();
+        memory
+            .add("Fact two", Some("user-1"), None, None, None, false)
+            .await
+            .unwrap();
+        memory
+            .add("Fact three", Some("user-2"), None, None, None, false)
+            .await
+            .unwrap();
+
+        // Get all (unfiltered)
+        let all = memory.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(all.len(), 3);
+
+        // Delete all for user-1
+        memory.delete_all(Some("user-1"), None, None).await.unwrap();
+
+        // Only user-2's memory remains
+        let remaining = memory.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].user_id.as_deref(), Some("user-2"));
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "history-sqlite")]
+    async fn test_e2e_history_tracking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = MemorusConfig::default();
+        config.memory.history.enabled = true;
+        config.memory.history.db_path = dir
+            .path()
+            .join("history.db")
+            .to_string_lossy()
+            .to_string();
+
+        let memory = AsyncMemory::new(config).await.unwrap();
+
+        // Add a memory
+        let added = memory
+            .add("Original fact", Some("user-1"), None, None, None, false)
+            .await
+            .unwrap();
+        let id = &added.results[0].id;
+
+        // Update it
+        memory.update(id, "Updated fact").await.unwrap();
+
+        // Check history
+        let history = memory.history(id).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(matches!(history[0].event, MemoryEvent::Add));
+        assert!(matches!(history[1].event, MemoryEvent::Update));
+    }
+
+    #[tokio::test]
+    async fn test_e2e_reset() {
+        let memory = AsyncMemory::default_async().await.unwrap();
+
+        // Add some memories
+        memory
+            .add("Memory A", None, None, None, None, false)
+            .await
+            .unwrap();
+        memory
+            .add("Memory B", None, None, None, None, false)
+            .await
+            .unwrap();
+
+        // Verify they exist
+        let all = memory.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(all.len(), 2);
+
+        // Reset
+        memory.reset().await.unwrap();
+
+        // Verify empty (after reset, collections are cleared, so get_all returns empty)
+        let all = memory.get_all(None, None, None, None).await.unwrap();
+        assert!(all.is_empty());
+    }
+}

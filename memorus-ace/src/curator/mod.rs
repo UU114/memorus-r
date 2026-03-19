@@ -1,0 +1,676 @@
+//! Curator -- semantic deduplication of candidate bullets against existing memory.
+//!
+//! The Curator sits between the Reflector pipeline (which produces
+//! [`CandidateBullet`]s) and the storage layer. It compares each candidate
+//! against existing [`BulletMetadata`] records using cosine similarity on
+//! embeddings (with Jaccard token overlap as a fallback) and classifies them
+//! into three buckets: **add**, **merge**, or **skip**.
+
+pub mod conflict;
+pub mod dedup;
+
+use std::collections::HashSet;
+
+use memorus_core::models::BulletMetadata;
+use uuid::Uuid;
+
+use crate::reflector::stage4_distill::CandidateBullet;
+
+use self::dedup::{cosine_similarity, token_overlap};
+
+// ---------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------
+
+/// Thresholds and feature flags for the Curator.
+#[derive(Debug, Clone)]
+pub struct CuratorConfig {
+    /// Similarity at or above which two bullets are considered duplicates
+    /// and the candidate is merged into the existing one (default: 0.8).
+    pub dedup_threshold: f64,
+    /// Similarity at or above which the candidate is skipped entirely because
+    /// it adds no new information (default: 0.95).
+    pub skip_threshold: f64,
+    /// When true, fall back to Jaccard token overlap when embeddings are
+    /// unavailable for either side of the comparison (default: true).
+    pub token_overlap_fallback: bool,
+    /// When true, run conflict detection on each candidate (default: true).
+    pub conflict_detection: bool,
+    /// Minimum similarity for conflict detection range (default: 0.5).
+    pub conflict_similarity_min: f64,
+    /// Maximum similarity for conflict detection range (default: 0.8).
+    pub conflict_similarity_max: f64,
+}
+
+impl Default for CuratorConfig {
+    fn default() -> Self {
+        Self {
+            dedup_threshold: 0.8,
+            skip_threshold: 0.95,
+            token_overlap_fallback: true,
+            conflict_detection: true,
+            conflict_similarity_min: 0.5,
+            conflict_similarity_max: 0.8,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Result types
+// ---------------------------------------------------------------------------
+
+/// Aggregated outcome of a curation pass.
+#[derive(Debug, Clone, Default)]
+pub struct CurateResult {
+    /// Candidates that are novel enough to be added as new bullets.
+    pub to_add: Vec<CandidateBullet>,
+    /// Candidates that overlap with an existing bullet and should replace it.
+    pub to_merge: Vec<MergeAction>,
+    /// Candidates that are near-duplicates and should be discarded.
+    pub to_skip: Vec<SkipAction>,
+    /// Detected conflicts (reserved -- always empty in this Story).
+    pub conflicts: Vec<ConflictInfo>,
+}
+
+/// Describes a merge between a candidate and an existing bullet.
+#[derive(Debug, Clone)]
+pub struct MergeAction {
+    /// UUID of the existing bullet to be replaced / updated.
+    pub existing_id: Uuid,
+    /// The merged bullet produced by combining the candidate and existing data.
+    pub merged_bullet: CandidateBullet,
+    /// The similarity score that triggered the merge.
+    pub similarity: f64,
+}
+
+/// Describes why a candidate was skipped.
+#[derive(Debug, Clone)]
+pub struct SkipAction {
+    /// UUID of the existing bullet that made the candidate redundant.
+    pub existing_id: Uuid,
+    /// The similarity score.
+    pub similarity: f64,
+    /// Human-readable reason.
+    pub reason: String,
+}
+
+// Re-export conflict types for public API convenience.
+pub use self::conflict::{ConflictInfo, ConflictType};
+
+// ---------------------------------------------------------------------------
+// Curator
+// ---------------------------------------------------------------------------
+
+/// Pure-computation curator -- no LLM calls, no async I/O.
+pub struct Curator {
+    config: CuratorConfig,
+}
+
+impl Curator {
+    /// Create a new Curator with the given configuration.
+    pub fn new(config: CuratorConfig) -> Self {
+        Self { config }
+    }
+
+    /// Curate a batch of candidates against existing memory.
+    ///
+    /// For each candidate the best matching existing bullet is found and the
+    /// candidate is classified as:
+    /// - **skip** when similarity >= skip_threshold,
+    /// - **merge** when similarity >= dedup_threshold (but below skip),
+    /// - **add** otherwise.
+    ///
+    /// Additionally, when `conflict_detection` is enabled, each candidate is
+    /// checked for semantic conflicts against existing bullets. Conflicts are
+    /// **advisory only** and never affect the add/merge/skip classification.
+    pub fn curate(
+        &self,
+        candidates: Vec<CandidateBullet>,
+        existing: &[BulletMetadata],
+    ) -> CurateResult {
+        let mut result = CurateResult::default();
+
+        for candidate in candidates {
+            // --- Conflict detection (advisory) ---
+            if self.config.conflict_detection {
+                let conflicts = conflict::detect_conflicts(
+                    &candidate,
+                    existing,
+                    |c, b| self.compute_similarity(c, b),
+                    self.config.conflict_similarity_min,
+                    self.config.conflict_similarity_max,
+                );
+                result.conflicts.extend(conflicts);
+            }
+
+            // --- Dedup classification ---
+            match self.find_best_match(&candidate, existing) {
+                Some((best, similarity)) if similarity >= self.config.skip_threshold => {
+                    result.to_skip.push(SkipAction {
+                        existing_id: best.id,
+                        similarity,
+                        reason: format!(
+                            "Near-duplicate (similarity {similarity:.4}) of existing bullet {}",
+                            best.id
+                        ),
+                    });
+                }
+                Some((best, similarity)) if similarity >= self.config.dedup_threshold => {
+                    let merged = self.merge(&candidate, best);
+                    result.to_merge.push(MergeAction {
+                        existing_id: best.id,
+                        merged_bullet: merged,
+                        similarity,
+                    });
+                }
+                _ => {
+                    result.to_add.push(candidate);
+                }
+            }
+        }
+
+        result
+    }
+
+    /// Find the existing bullet most similar to the candidate.
+    ///
+    /// Returns None when existing is empty.
+    fn find_best_match<'a>(
+        &self,
+        candidate: &CandidateBullet,
+        existing: &'a [BulletMetadata],
+    ) -> Option<(&'a BulletMetadata, f64)> {
+        let mut best: Option<(&'a BulletMetadata, f64)> = None;
+
+        for bullet in existing {
+            let sim = self.compute_similarity(candidate, bullet);
+            if let Some((_, best_sim)) = best {
+                if sim > best_sim {
+                    best = Some((bullet, sim));
+                }
+            } else {
+                best = Some((bullet, sim));
+            }
+        }
+
+        best
+    }
+
+    /// Compute similarity between a candidate and an existing bullet.
+    ///
+    /// Prefers cosine similarity on embeddings when both sides have them;
+    /// falls back to Jaccard token overlap when configured.
+    fn compute_similarity(&self, candidate: &CandidateBullet, existing: &BulletMetadata) -> f64 {
+        if let (Some(emb_a), Some(emb_b)) = (&candidate.embedding, &existing.embedding) {
+            return cosine_similarity(emb_a, emb_b);
+        }
+
+        if self.config.token_overlap_fallback {
+            return token_overlap(&candidate.content, &existing.content);
+        }
+
+        0.0
+    }
+
+    /// Merge a candidate with an existing bullet, producing a new
+    /// CandidateBullet that combines the best of both.
+    ///
+    /// Strategy:
+    /// - content: keep the longer version.
+    /// - instructivity_score: keep the higher value.
+    /// - tags, related_tools, key_entities: union (deduplicated).
+    /// - All other fields: keep the candidate values.
+    fn merge(&self, candidate: &CandidateBullet, existing: &BulletMetadata) -> CandidateBullet {
+        let content = if existing.content.len() > candidate.content.len() {
+            existing.content.clone()
+        } else {
+            candidate.content.clone()
+        };
+
+        let instructivity_score =
+            candidate.instructivity_score.max(existing.instructivity_score);
+
+        let tags = merge_string_vecs(&candidate.tags, &existing.tags);
+        let related_tools = merge_string_vecs(&candidate.related_tools, &existing.related_tools);
+        let key_entities = merge_string_vecs(&candidate.key_entities, &existing.key_entities);
+
+        CandidateBullet {
+            content,
+            code_content: candidate.code_content.clone(),
+            knowledge_type: candidate.knowledge_type.clone(),
+            section: candidate.section.clone(),
+            instructivity_score,
+            related_tools,
+            related_files: candidate.related_files.clone(),
+            key_entities,
+            tags,
+            distilled_rule: candidate.distilled_rule.clone(),
+            source_type: candidate.source_type.clone(),
+            metadata: candidate.metadata.clone(),
+            embedding: candidate.embedding.clone(),
+        }
+    }
+}
+
+impl Default for Curator {
+    fn default() -> Self {
+        Self::new(CuratorConfig::default())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Merge two string vectors into one, preserving order (candidate first) and
+/// removing duplicates.
+fn merge_string_vecs(a: &[String], b: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut result = Vec::new();
+    for item in a.iter().chain(b.iter()) {
+        if seen.insert(item.clone()) {
+            result.push(item.clone());
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use memorus_core::models::{KnowledgeType, Section, SourceType};
+
+    use super::*;
+
+    // -- Test helpers --------------------------------------------------------
+
+    /// Build a minimal CandidateBullet for testing.
+    fn make_candidate(content: &str) -> CandidateBullet {
+        CandidateBullet {
+            content: content.to_string(),
+            code_content: None,
+            knowledge_type: KnowledgeType::Method,
+            section: Section::Commands,
+            instructivity_score: 70,
+            related_tools: vec!["cargo".to_string()],
+            related_files: vec![],
+            key_entities: vec!["rust".to_string()],
+            tags: vec!["type:method".to_string()],
+            distilled_rule: None,
+            source_type: SourceType::Interaction,
+            metadata: HashMap::new(),
+            embedding: None,
+        }
+    }
+
+    /// Build a minimal BulletMetadata for testing.
+    fn make_existing(content: &str) -> BulletMetadata {
+        BulletMetadata {
+            content: content.to_string(),
+            ..BulletMetadata::default()
+        }
+    }
+
+    /// Build a CandidateBullet with an embedding.
+    fn make_candidate_with_embedding(content: &str, emb: Vec<f32>) -> CandidateBullet {
+        let mut c = make_candidate(content);
+        c.embedding = Some(emb);
+        c
+    }
+
+    /// Build a BulletMetadata with an embedding.
+    fn make_existing_with_embedding(content: &str, emb: Vec<f32>) -> BulletMetadata {
+        let mut b = make_existing(content);
+        b.embedding = Some(emb);
+        b
+    }
+
+    // -- Novel knowledge -> to_add -------------------------------------------
+
+    #[test]
+    fn test_novel_knowledge_added() {
+        let curator = Curator::default();
+        let candidates = vec![make_candidate("brand new knowledge")];
+        let existing = vec![make_existing("completely different topic")];
+
+        let result = curator.curate(candidates, &existing);
+        assert_eq!(result.to_add.len(), 1);
+        assert!(result.to_merge.is_empty());
+        assert!(result.to_skip.is_empty());
+    }
+
+    // -- High similarity -> to_skip ------------------------------------------
+
+    #[test]
+    fn test_high_similarity_skipped() {
+        let curator = Curator::default();
+        let candidates =
+            vec![make_candidate_with_embedding("use cargo build", vec![1.0, 0.0, 0.0])];
+        let existing =
+            vec![make_existing_with_embedding("use cargo build", vec![1.0, 0.0, 0.0])];
+
+        let result = curator.curate(candidates, &existing);
+        assert!(result.to_add.is_empty());
+        assert!(result.to_merge.is_empty());
+        assert_eq!(result.to_skip.len(), 1);
+        assert!((result.to_skip[0].similarity - 1.0).abs() < 1e-6);
+    }
+
+    // -- Medium similarity -> to_merge ---------------------------------------
+
+    #[test]
+    fn test_medium_similarity_merged() {
+        let a = vec![1.0, 0.0, 0.0];
+        let b = vec![0.9, 0.4359, 0.0];
+
+        let sim = dedup::cosine_similarity(&a, &b);
+        assert!(
+            (0.8..0.95).contains(&sim),
+            "test setup: expected similarity in [0.8, 0.95), got {sim}"
+        );
+
+        let curator = Curator::default();
+        let candidates = vec![make_candidate_with_embedding("use cargo build", a)];
+        let existing = vec![make_existing_with_embedding("use cargo build --release", b)];
+
+        let result = curator.curate(candidates, &existing);
+        assert!(result.to_add.is_empty());
+        assert_eq!(result.to_merge.len(), 1);
+        assert!(result.to_skip.is_empty());
+        assert!(result.to_merge[0].similarity >= 0.8);
+        assert!(result.to_merge[0].similarity < 0.95);
+    }
+
+    // -- Low similarity -> to_add --------------------------------------------
+
+    #[test]
+    fn test_low_similarity_added() {
+        let candidates = vec![make_candidate_with_embedding("topic A", vec![1.0, 0.0])];
+        let existing = vec![make_existing_with_embedding("topic B", vec![0.0, 1.0])];
+
+        let curator = Curator::default();
+        let result = curator.curate(candidates, &existing);
+        assert_eq!(result.to_add.len(), 1);
+        assert!(result.to_merge.is_empty());
+        assert!(result.to_skip.is_empty());
+    }
+
+    // -- Empty candidates ----------------------------------------------------
+
+    #[test]
+    fn test_empty_candidates() {
+        let curator = Curator::default();
+        let result = curator.curate(vec![], &[make_existing("something")]);
+        assert!(result.to_add.is_empty());
+        assert!(result.to_merge.is_empty());
+        assert!(result.to_skip.is_empty());
+    }
+
+    // -- Empty existing memory -----------------------------------------------
+
+    #[test]
+    fn test_empty_existing() {
+        let curator = Curator::default();
+        let candidates = vec![make_candidate("knowledge A"), make_candidate("knowledge B")];
+        let result = curator.curate(candidates, &[]);
+        assert_eq!(result.to_add.len(), 2);
+        assert!(result.to_merge.is_empty());
+        assert!(result.to_skip.is_empty());
+    }
+
+    // -- Batch deduplication -------------------------------------------------
+
+    #[test]
+    fn test_batch_mixed_results() {
+        let curator = Curator::default();
+
+        let c1 = make_candidate_with_embedding("skip me", vec![1.0, 0.0, 0.0]);
+        let c2 = make_candidate_with_embedding("add me", vec![0.0, 1.0, 0.0]);
+        let c3 = make_candidate_with_embedding("merge me", vec![0.9, 0.4359, 0.0]);
+
+        let existing = vec![make_existing_with_embedding("existing", vec![1.0, 0.0, 0.0])];
+
+        let result = curator.curate(vec![c1, c2, c3], &existing);
+        assert_eq!(result.to_skip.len(), 1, "one skip expected");
+        assert_eq!(result.to_add.len(), 1, "one add expected");
+        assert_eq!(result.to_merge.len(), 1, "one merge expected");
+    }
+
+    // -- Token overlap fallback ----------------------------------------------
+
+    #[test]
+    fn test_token_overlap_fallback_identical() {
+        let curator = Curator::default();
+        let candidates = vec![make_candidate("use cargo build")];
+        let existing = vec![make_existing("use cargo build")];
+
+        let result = curator.curate(candidates, &existing);
+        assert_eq!(result.to_skip.len(), 1);
+        assert!(result.to_add.is_empty());
+    }
+
+    #[test]
+    fn test_token_overlap_fallback_partial() {
+        let curator = Curator::default();
+        let candidates = vec![make_candidate("use cargo build")];
+        let existing = vec![make_existing("use cargo test")];
+
+        let result = curator.curate(candidates, &existing);
+        assert_eq!(result.to_add.len(), 1);
+    }
+
+    #[test]
+    fn test_token_overlap_disabled() {
+        let config = CuratorConfig {
+            token_overlap_fallback: false,
+            ..CuratorConfig::default()
+        };
+        let curator = Curator::new(config);
+        let candidates = vec![make_candidate("use cargo build")];
+        let existing = vec![make_existing("use cargo build")];
+
+        let result = curator.curate(candidates, &existing);
+        assert_eq!(result.to_add.len(), 1);
+        assert!(result.to_skip.is_empty());
+    }
+
+    // -- Merge strategy ------------------------------------------------------
+
+    #[test]
+    fn test_merge_keeps_longer_content() {
+        let curator = Curator::default();
+        let mut candidate = make_candidate("short");
+        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+
+        let mut existing = make_existing("this is a much longer content string");
+        existing.embedding = Some(vec![1.0, 0.0, 0.0]);
+
+        let result = curator.curate(vec![candidate], &[existing.clone()]);
+        assert_eq!(result.to_merge.len(), 1);
+        assert_eq!(result.to_merge[0].merged_bullet.content, existing.content);
+    }
+
+    #[test]
+    fn test_merge_keeps_higher_score() {
+        let curator = Curator::default();
+        let mut candidate = make_candidate("content");
+        candidate.instructivity_score = 90;
+        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+
+        let mut existing = make_existing("content");
+        existing.instructivity_score = 60;
+        existing.embedding = Some(vec![1.0, 0.0, 0.0]);
+
+        let result = curator.curate(vec![candidate], &[existing]);
+        assert_eq!(result.to_merge.len(), 1);
+        assert_eq!(result.to_merge[0].merged_bullet.instructivity_score, 90);
+    }
+
+    #[test]
+    fn test_merge_keeps_higher_existing_score() {
+        let curator = Curator::default();
+        let mut candidate = make_candidate("content");
+        candidate.instructivity_score = 50;
+        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+
+        let mut existing = make_existing("content");
+        existing.instructivity_score = 85;
+        existing.embedding = Some(vec![1.0, 0.0, 0.0]);
+
+        let result = curator.curate(vec![candidate], &[existing]);
+        assert_eq!(result.to_merge.len(), 1);
+        assert_eq!(result.to_merge[0].merged_bullet.instructivity_score, 85);
+    }
+
+    #[test]
+    fn test_merge_unions_tags() {
+        let curator = Curator::default();
+        let mut candidate = make_candidate("content");
+        candidate.tags = vec!["a".to_string(), "b".to_string()];
+        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+
+        let mut existing = make_existing("content");
+        existing.tags = vec!["b".to_string(), "c".to_string()];
+        existing.embedding = Some(vec![1.0, 0.0, 0.0]);
+
+        let result = curator.curate(vec![candidate], &[existing]);
+        assert_eq!(result.to_merge.len(), 1);
+        let merged_tags = &result.to_merge[0].merged_bullet.tags;
+        assert!(merged_tags.contains(&"a".to_string()));
+        assert!(merged_tags.contains(&"b".to_string()));
+        assert!(merged_tags.contains(&"c".to_string()));
+        assert_eq!(merged_tags.len(), 3, "no duplicates in merged tags");
+    }
+
+    #[test]
+    fn test_merge_unions_tools() {
+        let curator = Curator::default();
+        let mut candidate = make_candidate("content");
+        candidate.related_tools = vec!["cargo".to_string(), "rustc".to_string()];
+        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+
+        let mut existing = make_existing("content");
+        existing.related_tools = vec!["rustc".to_string(), "clippy".to_string()];
+        existing.embedding = Some(vec![1.0, 0.0, 0.0]);
+
+        let result = curator.curate(vec![candidate], &[existing]);
+        assert_eq!(result.to_merge.len(), 1);
+        let merged_tools = &result.to_merge[0].merged_bullet.related_tools;
+        assert!(merged_tools.contains(&"cargo".to_string()));
+        assert!(merged_tools.contains(&"rustc".to_string()));
+        assert!(merged_tools.contains(&"clippy".to_string()));
+        assert_eq!(merged_tools.len(), 3);
+    }
+
+    #[test]
+    fn test_merge_unions_entities() {
+        let curator = Curator::default();
+        let mut candidate = make_candidate("content");
+        candidate.key_entities = vec!["rust".to_string(), "wasm".to_string()];
+        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+
+        let mut existing = make_existing("content");
+        existing.key_entities = vec!["wasm".to_string(), "tokio".to_string()];
+        existing.embedding = Some(vec![1.0, 0.0, 0.0]);
+
+        let result = curator.curate(vec![candidate], &[existing]);
+        assert_eq!(result.to_merge.len(), 1);
+        let merged = &result.to_merge[0].merged_bullet.key_entities;
+        assert!(merged.contains(&"rust".to_string()));
+        assert!(merged.contains(&"wasm".to_string()));
+        assert!(merged.contains(&"tokio".to_string()));
+        assert_eq!(merged.len(), 3);
+    }
+
+    // -- Conflict detection integrated into curate ----------------------------
+
+    #[test]
+    fn test_no_conflicts_for_identical_content() {
+        // Identical content has similarity 1.0, which is >= conflict_similarity_max,
+        // so no conflict detection is attempted.
+        let curator = Curator::default();
+        let candidates = vec![make_candidate("anything")];
+        let existing = vec![make_existing("anything")];
+
+        let result = curator.curate(candidates, &existing);
+        assert!(result.conflicts.is_empty());
+    }
+
+    #[test]
+    fn test_conflict_detection_disabled() {
+        let config = CuratorConfig {
+            conflict_detection: false,
+            ..CuratorConfig::default()
+        };
+        let curator = Curator::new(config);
+        // Even with contradictory content, no conflicts when disabled
+        let candidates = vec![make_candidate("do not use unwrap in production")];
+        let existing = vec![make_existing("use unwrap in production")];
+
+        let result = curator.curate(candidates, &existing);
+        assert!(result.conflicts.is_empty());
+    }
+
+    #[test]
+    fn test_conflict_detected_via_curate() {
+        // Use embeddings to control the similarity score precisely.
+        // We want similarity in [0.5, 0.8) to trigger conflict detection.
+        // cos([1,0,0], [0.8,0.6,0]) = 0.8/1.0 = 0.8 -- that is at sim_max boundary.
+        // cos([1,0,0], [0.7,0.7,0]) ≈ 0.7/0.9899 ≈ 0.707 -- in range [0.5, 0.8).
+        let mut candidate = make_candidate("Do not use unwrap in production");
+        candidate.embedding = Some(vec![1.0, 0.0, 0.0]);
+
+        let mut existing = make_existing("Use unwrap in production");
+        existing.embedding = Some(vec![0.7, 0.7, 0.0]);
+
+        let curator = Curator::default();
+        let result = curator.curate(vec![candidate], &[existing]);
+        // The candidate should be added (similarity ~0.707 < dedup_threshold 0.8)
+        assert_eq!(result.to_add.len(), 1);
+        // And a conflict should be detected (negation difference)
+        assert_eq!(result.conflicts.len(), 1);
+        assert_eq!(result.conflicts[0].conflict_type, ConflictType::Negation);
+    }
+
+    // -- CuratorConfig default -----------------------------------------------
+
+    #[test]
+    fn test_config_defaults() {
+        let config = CuratorConfig::default();
+        assert!((config.dedup_threshold - 0.8).abs() < 1e-6);
+        assert!((config.skip_threshold - 0.95).abs() < 1e-6);
+        assert!(config.token_overlap_fallback);
+        assert!(config.conflict_detection);
+        assert!((config.conflict_similarity_min - 0.5).abs() < 1e-6);
+        assert!((config.conflict_similarity_max - 0.8).abs() < 1e-6);
+    }
+
+    // -- Curator::default ----------------------------------------------------
+
+    #[test]
+    fn test_curator_default() {
+        let curator = Curator::default();
+        assert!((curator.config.dedup_threshold - 0.8).abs() < 1e-6);
+    }
+
+    // -- merge_string_vecs helper --------------------------------------------
+
+    #[test]
+    fn test_merge_string_vecs_basic() {
+        let a = vec!["x".to_string(), "y".to_string()];
+        let b = vec!["y".to_string(), "z".to_string()];
+        let merged = super::merge_string_vecs(&a, &b);
+        assert_eq!(merged, vec!["x", "y", "z"]);
+    }
+
+    #[test]
+    fn test_merge_string_vecs_empty() {
+        let merged = super::merge_string_vecs(&[], &[]);
+        assert!(merged.is_empty());
+    }
+}
