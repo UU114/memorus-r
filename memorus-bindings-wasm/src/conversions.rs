@@ -10,9 +10,12 @@ pub struct WasmBullet {
     pub id: String,
     pub content: String,
     pub hash: String,
+    pub memory_category: String,
     pub metadata: HashMap<String, serde_json::Value>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_verified_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding: Option<Vec<f32>>,
 }

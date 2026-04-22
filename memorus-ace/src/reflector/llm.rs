@@ -129,6 +129,7 @@ impl LlmBulletRaw {
             tags: self.tags,
             distilled_rule: None,
             source_type: SourceType::Interaction,
+            memory_category: memorus_core::models::MemoryCategory::General,
             metadata,
             embedding: None,
         }

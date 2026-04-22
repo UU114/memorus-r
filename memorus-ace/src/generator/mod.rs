@@ -4,11 +4,14 @@
 //! scoring layers with decay weighting and recency boost to rank memory bullets.
 
 pub mod budget;
+pub mod derivability;
+pub mod freshness;
 pub mod keyword;
 pub mod metadata;
 pub mod scope;
 pub mod scorer;
 pub mod semantic;
+pub mod verification;
 
 use chrono::Utc;
 use memorus_core::models::bullet::BulletMetadata;
@@ -102,6 +105,10 @@ pub struct ScoredBullet {
     pub mode: SearchMode,
     /// Estimated token count (populated by [`budget::apply_budget`], default 0)
     pub token_count: usize,
+    /// Advisory hints: what to verify before acting on this memory.
+    pub verification_hints: Vec<verification::VerificationHint>,
+    /// Age-based staleness information for consumer display.
+    pub freshness: freshness::FreshnessInfo,
 }
 
 /// Four-layer hybrid retrieval engine.
@@ -152,9 +159,15 @@ impl Generator {
                     &mode,
                     &search_config.scope,
                 );
+                // Apply derivability penalty
+                let deriv = derivability::compute_derivability(&bullet.content);
+                let adjusted_score = final_score * deriv.weight_modifier;
+
                 ScoredBullet {
+                    verification_hints: verification::generate_hints(&bullet.content),
+                    freshness: freshness::compute_freshness(bullet),
                     bullet: bullet.clone(),
-                    final_score,
+                    final_score: adjusted_score,
                     scores,
                     mode,
                     token_count: 0,

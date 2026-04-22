@@ -80,14 +80,17 @@ mod tests {
 
     /// Helper: create a ScoredBullet with the given content and score.
     fn make_scored(content: &str, score: f64) -> ScoredBullet {
+        let bullet = BulletMetadata {
+            content: content.to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            decay_weight: 1.0,
+            ..BulletMetadata::default()
+        };
         ScoredBullet {
-            bullet: BulletMetadata {
-                content: content.to_string(),
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-                decay_weight: 1.0,
-                ..BulletMetadata::default()
-            },
+            verification_hints: crate::generator::verification::generate_hints(&bullet.content),
+            freshness: crate::generator::freshness::compute_freshness(&bullet),
+            bullet,
             final_score: score,
             scores: ScoreBreakdown::default(),
             mode: SearchMode::Full,

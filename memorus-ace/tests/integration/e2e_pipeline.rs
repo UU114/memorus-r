@@ -550,6 +550,7 @@ fn test_curator_conflict_detection() {
         tags: vec![],
         distilled_rule: None,
         source_type: memorus_core::models::SourceType::Interaction,
+        memory_category: memorus_core::models::MemoryCategory::General,
         metadata: HashMap::new(),
         embedding: Some(vec![1.0, 0.0, 0.0]),
     };

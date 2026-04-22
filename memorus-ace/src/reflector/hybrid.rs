@@ -184,7 +184,7 @@ mod tests {
     }
 
     fn make_test_bullet(content: &str) -> CandidateBullet {
-        use memorus_core::models::{KnowledgeType, Section, SourceType};
+        use memorus_core::models::{KnowledgeType, MemoryCategory, Section, SourceType};
         use std::collections::HashMap;
         CandidateBullet {
             content: content.to_string(),
@@ -198,6 +198,7 @@ mod tests {
             tags: vec![],
             distilled_rule: None,
             source_type: SourceType::Interaction,
+            memory_category: MemoryCategory::General,
             metadata: HashMap::new(),
             embedding: None,
         }

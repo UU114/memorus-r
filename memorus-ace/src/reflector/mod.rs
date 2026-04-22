@@ -40,6 +40,16 @@ impl Default for ReflectorMode {
     }
 }
 
+/// Execution mode for the reflector pipeline.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub enum ReflectorExecMode {
+    /// Run the pipeline synchronously (blocks until complete).
+    #[default]
+    Sync,
+    /// Fire-and-forget: return immediately, deliver results via channel.
+    Async,
+}
+
 // ---------------------------------------------------------------------------
 // ReflectorConfig
 // ---------------------------------------------------------------------------
@@ -63,6 +73,9 @@ pub struct ReflectorConfig {
     pub llm_timeout_ms: u64,
     /// Maximum number of bullets the LLM is allowed to return.
     pub max_bullets_per_llm: usize,
+    /// Execution mode: Sync (default) or Async (fire-and-forget).
+    #[serde(default)]
+    pub exec_mode: ReflectorExecMode,
 }
 
 impl Default for ReflectorConfig {
@@ -76,6 +89,7 @@ impl Default for ReflectorConfig {
             custom_privacy_patterns: Vec::new(),
             llm_timeout_ms: 5000,
             max_bullets_per_llm: 10,
+            exec_mode: ReflectorExecMode::Sync,
         }
     }
 }
@@ -232,6 +246,36 @@ impl AsyncReflector {
                 .await
             }
         }
+    }
+
+    /// Fire-and-forget reflection: spawns the pipeline in the background
+    /// and delivers results via the provided channel.
+    ///
+    /// Returns immediately. The caller receives results asynchronously
+    /// through `tx`. If the pipeline fails, nothing is sent.
+    ///
+    /// This is useful for high-frequency scenarios where blocking on
+    /// memory extraction would degrade user-facing latency.
+    /// Fire-and-forget reflection using `tokio::task::spawn_blocking`.
+    ///
+    /// The synchronous `Reflector` pipeline runs on a blocking thread pool
+    /// and delivers results via the provided channel. Since `Reflector`
+    /// contains `Box<dyn PatternRule>` (not `Clone`), we share via `Arc`.
+    pub fn reflect_background(
+        self: &Arc<Self>,
+        event: InteractionEvent,
+        history: Vec<InteractionEvent>,
+        tx: tokio::sync::mpsc::Sender<Vec<CandidateBullet>>,
+    ) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let results = tokio::task::spawn_blocking(move || {
+                this.rules_reflector.reflect(&event, &history)
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(results).await;
+        });
     }
 }
 
@@ -783,5 +827,39 @@ mod tests {
         );
         let bullets = ar.reflect(&event, &[]).await;
         assert!(!bullets.is_empty(), "should fallback to rules on LLM error");
+    }
+
+    // -- Async execution mode ------------------------------------------------
+
+    #[test]
+    fn test_exec_mode_default_is_sync() {
+        let config = ReflectorConfig::default();
+        assert!(matches!(config.exec_mode, ReflectorExecMode::Sync));
+    }
+
+    #[tokio::test]
+    async fn test_reflect_background_delivers_results() {
+        let config = ReflectorConfig::default();
+        let ar = Arc::new(AsyncReflector::new(config, None));
+
+        let event = make_event(
+            "I got an error when running the build",
+            "You can fix this by updating the dependency version",
+            vec![],
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        ar.reflect_background(event, vec![], tx);
+
+        // Should receive results within a reasonable time
+        let results = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rx.recv(),
+        )
+        .await
+        .expect("should receive within timeout")
+        .expect("channel should not be closed");
+
+        assert!(!results.is_empty(), "background reflect should produce bullets");
     }
 }

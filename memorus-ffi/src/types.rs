@@ -42,6 +42,9 @@ pub struct MemorusBullet {
     pub id: *mut c_char,
     /// Heap-allocated content string. Free via `memorus_free_string`.
     pub content: *mut c_char,
+    /// Heap-allocated memory category string (e.g. "general", "feedback").
+    /// Free via `memorus_free_string`.
+    pub memory_category: *mut c_char,
     /// Unix timestamp (seconds since epoch) of creation.
     pub created_at: i64,
     /// Unix timestamp (seconds since epoch) of last update.

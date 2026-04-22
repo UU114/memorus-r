@@ -155,6 +155,50 @@ where
     conflicts
 }
 
+/// Detect conflicts between two existing bullets (for corpus consolidation).
+///
+/// This is a simplified version of [`detect_conflicts`] that works with
+/// two `BulletMetadata` instead of a `CandidateBullet` + `BulletMetadata`.
+pub fn detect_bullet_conflicts(
+    a: &BulletMetadata,
+    b: &BulletMetadata,
+    similarity: f64,
+) -> Vec<ConflictInfo> {
+    let a_lower = a.content.to_lowercase();
+    let b_lower = b.content.to_lowercase();
+    let mut conflicts = Vec::new();
+
+    // Negation check
+    let neg_a = count_negations(&a_lower);
+    let neg_b = count_negations(&b_lower);
+    if (neg_a > 0) != (neg_b > 0) {
+        conflicts.push(ConflictInfo {
+            candidate_content: a.content.clone(),
+            existing_id: b.id,
+            existing_content: b.content.clone(),
+            similarity,
+            conflict_type: ConflictType::Negation,
+            reason: format!(
+                "Negation mismatch ({neg_a} vs {neg_b} negation words)"
+            ),
+        });
+    }
+
+    // Antonym check
+    if let Some((word_a, word_b)) = find_antonym_pair(&a_lower, &b_lower) {
+        conflicts.push(ConflictInfo {
+            candidate_content: a.content.clone(),
+            existing_id: b.id,
+            existing_content: b.content.clone(),
+            similarity,
+            conflict_type: ConflictType::Contradiction,
+            reason: format!("Antonym pair: \"{word_a}\" vs \"{word_b}\""),
+        });
+    }
+
+    conflicts
+}
+
 // ---------------------------------------------------------------------------
 // Helper functions
 // ---------------------------------------------------------------------------
@@ -241,6 +285,7 @@ mod tests {
             tags: vec![],
             distilled_rule: None,
             source_type: SourceType::Interaction,
+            memory_category: memorus_core::models::MemoryCategory::General,
             metadata: HashMap::new(),
             embedding: None,
         }

@@ -121,9 +121,11 @@ impl Memory {
             id: id.clone(),
             content,
             hash,
+            memory_category: "general".to_string(),
             metadata,
             created_at: now.clone(),
             updated_at: now,
+            last_verified_at: None,
             embedding: None, // Don't expose raw embedding to JS by default.
         };
 

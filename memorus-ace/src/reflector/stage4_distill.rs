@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use regex::Regex;
 
-use memorus_core::models::{KnowledgeType, Section, SourceType};
+use memorus_core::models::{KnowledgeType, MemoryCategory, Section, SourceType};
 
 use crate::reflector::stage3_privacy::SanitizedCandidate;
 
@@ -37,6 +37,8 @@ pub struct CandidateBullet {
     pub source_type: SourceType,
     /// Arbitrary metadata carried forward for extensibility.
     pub metadata: HashMap<String, serde_json::Value>,
+    /// Who this memory serves (auto-inferred from content and rule).
+    pub memory_category: MemoryCategory,
     /// Embedding vector slot, initially `None` (populated by Curator).
     pub embedding: Option<Vec<f32>>,
 }
@@ -84,6 +86,12 @@ impl Stage4Distiller {
             None
         };
 
+        let memory_category = infer_memory_category(
+            &candidate.rule_name,
+            &candidate.content_hint,
+            &candidate.knowledge_type,
+        );
+
         let mut metadata = HashMap::new();
         metadata.insert(
             "rule_name".to_string(),
@@ -110,6 +118,7 @@ impl Stage4Distiller {
             tags,
             distilled_rule,
             source_type: SourceType::Interaction,
+            memory_category,
             metadata,
             embedding: None,
         }
@@ -236,6 +245,70 @@ fn generate_distilled_rule(kt: &KnowledgeType, content_hint: &str) -> Option<Str
     Some(format!("{prefix} {}", truncate_content(content_hint, 200)))
 }
 
+/// Infer the memory category from the rule name, content, and knowledge type.
+///
+/// Routing logic inspired by Claude Code's four-type taxonomy:
+/// - Feedback: user corrections/confirmations ("don't", "stop", "avoid", "改用")
+/// - Reference: external system pointers (URLs, Linear, Slack, Grafana, Jira)
+/// - Project: deadlines, milestones, decisions not derivable from code
+/// - User: role descriptions, expertise declarations
+/// - General: everything else (default)
+fn infer_memory_category(
+    rule_name: &str,
+    content: &str,
+    knowledge_type: &KnowledgeType,
+) -> MemoryCategory {
+    let lower = content.to_lowercase();
+
+    // Feedback: behavioral corrections or confirmations
+    let feedback_patterns = [
+        "don't", "do not", "stop ", "avoid ", "never ", "instead of",
+        "不要", "不应", "禁止", "改用", "换成", "别用",
+        "please use", "prefer ", "always use",
+    ];
+    if feedback_patterns.iter().any(|p| lower.contains(p)) {
+        return MemoryCategory::Feedback;
+    }
+    if *knowledge_type == KnowledgeType::Preference {
+        return MemoryCategory::Feedback;
+    }
+
+    // Reference: external system pointers
+    let reference_patterns = [
+        "http://", "https://", "linear", "slack", "grafana", "jira",
+        "confluence", "notion", "dashboard", "oncall",
+    ];
+    if reference_patterns.iter().any(|p| lower.contains(p)) {
+        return MemoryCategory::Reference;
+    }
+
+    // Project: deadlines, milestones, non-code decisions
+    let project_patterns = [
+        "deadline", "milestone", "release", "freeze", "sprint",
+        "截止", "里程碑", "发布", "上线",
+        "compliance", "legal", "stakeholder",
+    ];
+    if project_patterns.iter().any(|p| lower.contains(p)) {
+        return MemoryCategory::Project;
+    }
+
+    // User: role and expertise declarations
+    let user_patterns = [
+        "i am a", "i'm a", "my role", "my background", "years of experience",
+        "我是", "我的角色", "我负责",
+    ];
+    if user_patterns.iter().any(|p| lower.contains(p)) {
+        return MemoryCategory::User;
+    }
+
+    // ConfigChange rule often maps to Feedback
+    if rule_name == "config_change" {
+        return MemoryCategory::Feedback;
+    }
+
+    MemoryCategory::General
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -273,7 +346,50 @@ mod tests {
         assert_eq!(bullet.section, Section::Commands);
         assert_eq!(bullet.instructivity_score, 80);
         assert_eq!(bullet.source_type, SourceType::Interaction);
+        assert_eq!(bullet.memory_category, MemoryCategory::General);
         assert!(bullet.embedding.is_none());
+    }
+
+    // -- Memory category inference -------------------------------------------
+
+    #[test]
+    fn test_category_feedback_dont() {
+        let distiller = Stage4Distiller::default();
+        let candidate = make_sanitized("don't use unwrap in production");
+        let bullet = distiller.distill_one(candidate);
+        assert_eq!(bullet.memory_category, MemoryCategory::Feedback);
+    }
+
+    #[test]
+    fn test_category_feedback_chinese() {
+        let distiller = Stage4Distiller::default();
+        let candidate = make_sanitized("不要在测试中使用 mock");
+        let bullet = distiller.distill_one(candidate);
+        assert_eq!(bullet.memory_category, MemoryCategory::Feedback);
+    }
+
+    #[test]
+    fn test_category_reference_url() {
+        let distiller = Stage4Distiller::default();
+        let candidate = make_sanitized("Check the dashboard at https://grafana.internal/d/api-latency");
+        let bullet = distiller.distill_one(candidate);
+        assert_eq!(bullet.memory_category, MemoryCategory::Reference);
+    }
+
+    #[test]
+    fn test_category_project_deadline() {
+        let distiller = Stage4Distiller::default();
+        let candidate = make_sanitized("Release freeze begins on 2026-03-05 for mobile");
+        let bullet = distiller.distill_one(candidate);
+        assert_eq!(bullet.memory_category, MemoryCategory::Project);
+    }
+
+    #[test]
+    fn test_category_user_role() {
+        let distiller = Stage4Distiller::default();
+        let candidate = make_sanitized("I am a data scientist focused on ML pipelines");
+        let bullet = distiller.distill_one(candidate);
+        assert_eq!(bullet.memory_category, MemoryCategory::User);
     }
 
     #[test]

@@ -133,6 +133,11 @@ typedef struct {
      */
     char *content;
     /**
+     * Heap-allocated memory category string (e.g. "general", "feedback").
+     * Free via `memorus_free_string`.
+     */
+    char *memory_category;
+    /**
      * Unix timestamp (seconds since epoch) of creation.
      */
     int64_t created_at;

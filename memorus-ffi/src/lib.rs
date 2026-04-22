@@ -332,12 +332,16 @@ pub unsafe extern "C" fn memorus_get(
         };
 
         match handle_ref.memory.get(id_str) {
-            Ok(bullet) => Box::into_raw(Box::new(MemorusBullet {
-                id: str_to_c(&bullet.id.to_string()),
-                content: str_to_c(&bullet.content),
-                created_at: bullet.created_at.timestamp(),
-                updated_at: bullet.updated_at.timestamp(),
-            })),
+            Ok(bullet) => {
+                let cat_str = format!("{:?}", bullet.memory_category).to_lowercase();
+                Box::into_raw(Box::new(MemorusBullet {
+                    id: str_to_c(&bullet.id.to_string()),
+                    content: str_to_c(&bullet.content),
+                    memory_category: str_to_c(&cat_str),
+                    created_at: bullet.created_at.timestamp(),
+                    updated_at: bullet.updated_at.timestamp(),
+                }))
+            },
             Err(e) => {
                 set_last_error(e.to_string());
                 ptr::null_mut()
@@ -553,6 +557,9 @@ pub unsafe extern "C" fn memorus_free_bullet(bullet: *mut MemorusBullet) {
         }
         if !bullet.content.is_null() {
             drop(unsafe { CString::from_raw(bullet.content) });
+        }
+        if !bullet.memory_category.is_null() {
+            drop(unsafe { CString::from_raw(bullet.memory_category) });
         }
     });
 }

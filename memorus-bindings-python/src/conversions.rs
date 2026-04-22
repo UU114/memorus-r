@@ -54,6 +54,14 @@ pub fn bullet_to_pydict<'py>(py: Python<'py>, bullet: &BulletMetadata) -> PyResu
         .unwrap_or_default()
         .as_str()
         .unwrap_or("interaction"))?;
+    dict.set_item("memory_category", serde_json::to_value(&bullet.memory_category)
+        .unwrap_or_default()
+        .as_str()
+        .unwrap_or("general"))?;
+    dict.set_item("last_verified_at", match &bullet.last_verified_at {
+        Some(dt) => dt.to_rfc3339().into_pyobject(py)?.into_any().unbind(),
+        None => py.None(),
+    })?;
     dict.set_item("scope", scope_to_string(&bullet.scope))?;
     dict.set_item("schema_version", bullet.schema_version)?;
     dict.set_item("incompatible_tags", vec_str_to_pylist(py, &bullet.incompatible_tags)?)?;

@@ -246,9 +246,127 @@ impl Curator {
             tags,
             distilled_rule: candidate.distilled_rule.clone(),
             source_type: candidate.source_type.clone(),
+            memory_category: candidate.memory_category.clone(),
             metadata: candidate.metadata.clone(),
             embedding: candidate.embedding.clone(),
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Corpus consolidation
+// ---------------------------------------------------------------------------
+
+/// A group of bullets that should be merged together.
+#[derive(Debug, Clone)]
+pub struct MergeGroup {
+    /// IDs of bullets in this group (the first is the "best" / survivor).
+    pub bullet_ids: Vec<uuid::Uuid>,
+    /// Maximum similarity within the group.
+    pub max_similarity: f64,
+}
+
+/// Result of a corpus-wide consolidation pass.
+#[derive(Debug, Clone, Default)]
+pub struct ConsolidateResult {
+    /// Groups of near-duplicate bullets that should be merged.
+    pub merge_groups: Vec<MergeGroup>,
+    /// IDs of bullets that are near-exact duplicates and can be removed.
+    pub redundant_ids: Vec<uuid::Uuid>,
+    /// Conflicts detected between bullets.
+    pub conflicts: Vec<conflict::ConflictInfo>,
+    /// Total bullet pairs compared.
+    pub pairs_compared: usize,
+}
+
+impl Curator {
+    /// Re-run deduplication across the entire corpus.
+    ///
+    /// Unlike [`curate`] which compares new candidates against existing bullets,
+    /// this method compares all existing bullets against each other to find
+    /// accumulated redundancy and conflicts.
+    ///
+    /// `max_per_pass` limits the number of bullets processed to avoid O(n^2)
+    /// blowup on large corpora. Pass `usize::MAX` to process everything.
+    pub fn consolidate_corpus(
+        &self,
+        bullets: &[BulletMetadata],
+        max_per_pass: usize,
+    ) -> ConsolidateResult {
+        let mut result = ConsolidateResult::default();
+        let n = bullets.len().min(max_per_pass);
+        if n < 2 {
+            return result;
+        }
+
+        let slice = &bullets[..n];
+
+        // Track which bullets are already grouped to avoid double-merging
+        let mut grouped: std::collections::HashSet<uuid::Uuid> = std::collections::HashSet::new();
+
+        for i in 0..n {
+            if grouped.contains(&slice[i].id) {
+                continue;
+            }
+            let mut group_ids = vec![slice[i].id];
+            let mut max_sim = 0.0_f64;
+
+            for j in (i + 1)..n {
+                if grouped.contains(&slice[j].id) {
+                    continue;
+                }
+                result.pairs_compared += 1;
+
+                let sim = self.compute_bullet_similarity(&slice[i], &slice[j]);
+
+                if sim >= self.config.skip_threshold {
+                    // Near-exact duplicate: mark for removal
+                    result.redundant_ids.push(slice[j].id);
+                    grouped.insert(slice[j].id);
+                } else if sim >= self.config.dedup_threshold {
+                    // Merge candidate
+                    group_ids.push(slice[j].id);
+                    grouped.insert(slice[j].id);
+                    max_sim = max_sim.max(sim);
+                }
+
+                // Conflict detection
+                if self.config.conflict_detection
+                    && sim >= self.config.conflict_similarity_min
+                    && sim < self.config.conflict_similarity_max
+                {
+                    let conflicts = conflict::detect_bullet_conflicts(
+                        &slice[i],
+                        &slice[j],
+                        sim,
+                    );
+                    result.conflicts.extend(conflicts);
+                }
+            }
+
+            if group_ids.len() > 1 {
+                grouped.insert(slice[i].id);
+                result.merge_groups.push(MergeGroup {
+                    bullet_ids: group_ids,
+                    max_similarity: max_sim,
+                });
+            }
+        }
+
+        result
+    }
+
+    /// Compute similarity between two existing bullets.
+    fn compute_bullet_similarity(&self, a: &BulletMetadata, b: &BulletMetadata) -> f64 {
+        if let (Some(emb_a), Some(emb_b)) = (&a.embedding, &b.embedding) {
+            return cosine_similarity(emb_a, emb_b);
+        }
+
+        if self.config.token_overlap_fallback {
+            return token_overlap(&a.content, &b.content);
+        }
+
+        0.0
     }
 }
 
@@ -283,7 +401,7 @@ fn merge_string_vecs(a: &[String], b: &[String]) -> Vec<String> {
 mod tests {
     use std::collections::HashMap;
 
-    use memorus_core::models::{KnowledgeType, Section, SourceType};
+    use memorus_core::models::{KnowledgeType, MemoryCategory, Section, SourceType};
 
     use super::*;
 
@@ -303,6 +421,7 @@ mod tests {
             tags: vec!["type:method".to_string()],
             distilled_rule: None,
             source_type: SourceType::Interaction,
+            memory_category: MemoryCategory::General,
             metadata: HashMap::new(),
             embedding: None,
         }
@@ -672,5 +791,57 @@ mod tests {
     fn test_merge_string_vecs_empty() {
         let merged = super::merge_string_vecs(&[], &[]);
         assert!(merged.is_empty());
+    }
+
+    // -- consolidate_corpus tests -------------------------------------------
+
+    #[test]
+    fn test_consolidate_empty_corpus() {
+        let curator = Curator::default();
+        let result = curator.consolidate_corpus(&[], usize::MAX);
+        assert!(result.merge_groups.is_empty());
+        assert!(result.redundant_ids.is_empty());
+        assert_eq!(result.pairs_compared, 0);
+    }
+
+    #[test]
+    fn test_consolidate_single_bullet() {
+        let curator = Curator::default();
+        let bullets = vec![make_existing("only one bullet")];
+        let result = curator.consolidate_corpus(&bullets, usize::MAX);
+        assert!(result.merge_groups.is_empty());
+        assert!(result.redundant_ids.is_empty());
+    }
+
+    #[test]
+    fn test_consolidate_finds_near_duplicates() {
+        let curator = Curator::new(CuratorConfig {
+            token_overlap_fallback: true,
+            skip_threshold: 0.95,
+            dedup_threshold: 0.5,
+            ..CuratorConfig::default()
+        });
+        let bullets = vec![
+            make_existing("use cargo build to compile the project"),
+            make_existing("use cargo build to compile the project today"),
+            make_existing("completely different topic about testing"),
+        ];
+        let result = curator.consolidate_corpus(&bullets, usize::MAX);
+        // The first two are very similar — should be grouped
+        assert!(
+            !result.merge_groups.is_empty() || !result.redundant_ids.is_empty(),
+            "should detect overlap between similar bullets"
+        );
+    }
+
+    #[test]
+    fn test_consolidate_respects_max_per_pass() {
+        let curator = Curator::default();
+        let bullets: Vec<BulletMetadata> = (0..10)
+            .map(|i| make_existing(&format!("bullet number {i}")))
+            .collect();
+        let result = curator.consolidate_corpus(&bullets, 3);
+        // Should only compare within the first 3 bullets
+        assert!(result.pairs_compared <= 3); // C(3,2) = 3
     }
 }

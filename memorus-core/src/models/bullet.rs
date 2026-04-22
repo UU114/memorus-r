@@ -48,6 +48,26 @@ pub enum Scope {
     Team(String),
 }
 
+/// Memory category: WHO does this memory serve?
+///
+/// Orthogonal to [`KnowledgeType`] (WHAT was learned).
+/// Inspired by Claude Code's four-type taxonomy (user/feedback/project/reference).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryCategory {
+    /// User role, preferences, expertise level.
+    User,
+    /// Behavioral correction or confirmation from the user.
+    Feedback,
+    /// Project context not derivable from code (deadlines, decisions).
+    Project,
+    /// Pointers to external systems (Linear, Slack, Grafana, etc.).
+    Reference,
+    /// Uncategorized (default).
+    #[default]
+    General,
+}
+
 // --- BulletMetadata ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +80,9 @@ pub struct BulletMetadata {
     pub instructivity_score: u8,
     pub recall_count: u32,
     pub last_recall: Option<DateTime<Utc>>,
+    /// When this memory was last verified against current state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_at: Option<DateTime<Utc>>,
     pub decay_weight: f64,
     pub related_tools: Vec<String>,
     pub related_files: Vec<String>,
@@ -67,6 +90,9 @@ pub struct BulletMetadata {
     pub tags: Vec<String>,
     pub distilled_rule: Option<String>,
     pub source_type: SourceType,
+    /// Who this memory serves (orthogonal to knowledge_type).
+    #[serde(default)]
+    pub memory_category: MemoryCategory,
     pub scope: Scope,
     pub schema_version: u8,
     pub incompatible_tags: Vec<String>,
@@ -92,6 +118,7 @@ impl Default for BulletMetadata {
             instructivity_score: 0,
             recall_count: 0,
             last_recall: None,
+            last_verified_at: None,
             decay_weight: 1.0,
             related_tools: Vec::new(),
             related_files: Vec::new(),
@@ -99,8 +126,9 @@ impl Default for BulletMetadata {
             tags: Vec::new(),
             distilled_rule: None,
             source_type: SourceType::Interaction,
+            memory_category: MemoryCategory::General,
             scope: Scope::Global,
-            schema_version: 1,
+            schema_version: 2,
             incompatible_tags: Vec::new(),
             metadata: HashMap::new(),
             user_id: None,
@@ -150,6 +178,7 @@ mod tests {
         assert_eq!(bullet.instructivity_score, 0);
         assert_eq!(bullet.recall_count, 0);
         assert!(bullet.last_recall.is_none());
+        assert!(bullet.last_verified_at.is_none());
         assert!((bullet.decay_weight - 1.0).abs() < f64::EPSILON);
         assert!(bullet.related_tools.is_empty());
         assert!(bullet.related_files.is_empty());
@@ -157,8 +186,9 @@ mod tests {
         assert!(bullet.tags.is_empty());
         assert!(bullet.distilled_rule.is_none());
         assert_eq!(bullet.source_type, SourceType::Interaction);
+        assert_eq!(bullet.memory_category, MemoryCategory::General);
         assert_eq!(bullet.scope, Scope::Global);
-        assert_eq!(bullet.schema_version, 1);
+        assert_eq!(bullet.schema_version, 2);
         assert!(bullet.incompatible_tags.is_empty());
         assert!(bullet.metadata.is_empty());
         assert!(bullet.user_id.is_none());
@@ -179,6 +209,9 @@ mod tests {
         assert_eq!(bullet.section, deserialized.section);
         assert_eq!(bullet.knowledge_type, deserialized.knowledge_type);
         assert_eq!(bullet.scope, deserialized.scope);
+        assert_eq!(bullet.memory_category, deserialized.memory_category);
+        assert_eq!(bullet.last_verified_at, deserialized.last_verified_at);
+        assert_eq!(bullet.schema_version, 2);
     }
 
     #[test]
@@ -286,5 +319,62 @@ mod tests {
         assert!(bullet.agent_id.is_none());
         assert!(bullet.run_id.is_none());
         assert!(bullet.embedding.is_none());
+    }
+
+    #[test]
+    fn test_schema_v1_backward_compat() {
+        // v1 JSON missing memory_category and last_verified_at should deserialize
+        // with defaults (General, None) thanks to #[serde(default)].
+        let json_str = r#"{
+            "id": "550e8400-e29b-41d4-a716-446655440000",
+            "content": "test",
+            "hash": "abc",
+            "section": "general",
+            "knowledge_type": "method",
+            "instructivity_score": 50,
+            "recall_count": 0,
+            "last_recall": null,
+            "decay_weight": 1.0,
+            "related_tools": [],
+            "related_files": [],
+            "key_entities": [],
+            "tags": [],
+            "distilled_rule": null,
+            "source_type": "interaction",
+            "scope": "global",
+            "schema_version": 1,
+            "incompatible_tags": [],
+            "metadata": {},
+            "user_id": null,
+            "agent_id": null,
+            "run_id": null,
+            "created_at": "2026-03-16T00:00:00Z",
+            "updated_at": "2026-03-16T00:00:00Z"
+        }"#;
+
+        let bullet: BulletMetadata =
+            serde_json::from_str(json_str).expect("v1 backward compat");
+        // New fields get serde defaults
+        assert_eq!(bullet.memory_category, MemoryCategory::General);
+        assert!(bullet.last_verified_at.is_none());
+        // schema_version stays as stored (1), not auto-bumped
+        assert_eq!(bullet.schema_version, 1);
+    }
+
+    #[test]
+    fn test_memory_category_serialization() {
+        let json = serde_json::to_string(&MemoryCategory::Feedback).unwrap();
+        assert_eq!(json, r#""feedback""#);
+
+        let json = serde_json::to_string(&MemoryCategory::User).unwrap();
+        assert_eq!(json, r#""user""#);
+
+        let deserialized: MemoryCategory =
+            serde_json::from_str(r#""project""#).unwrap();
+        assert_eq!(deserialized, MemoryCategory::Project);
+
+        let deserialized: MemoryCategory =
+            serde_json::from_str(r#""reference""#).unwrap();
+        assert_eq!(deserialized, MemoryCategory::Reference);
     }
 }

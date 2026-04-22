@@ -49,9 +49,11 @@ impl StoredBullet {
             id: self.id.clone(),
             content: self.content.clone(),
             hash: self.hash.clone(),
+            memory_category: "general".to_string(),
             metadata: self.metadata.clone(),
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
+            last_verified_at: None,
             embedding: None,
         }
     }

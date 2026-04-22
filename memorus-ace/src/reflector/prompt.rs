@@ -62,7 +62,7 @@ pub fn build_llm_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use memorus_core::models::{KnowledgeType, Section, SourceType};
+    use memorus_core::models::{KnowledgeType, MemoryCategory, Section, SourceType};
     use std::collections::HashMap;
 
     fn make_bullet(content: &str, kt: KnowledgeType) -> CandidateBullet {
@@ -78,6 +78,7 @@ mod tests {
             tags: vec![],
             distilled_rule: None,
             source_type: SourceType::Interaction,
+            memory_category: MemoryCategory::General,
             metadata: HashMap::new(),
             embedding: None,
         }
