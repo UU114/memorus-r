@@ -16,8 +16,10 @@ tokio.workspace = true
 async-trait = "0.1"
 futures-core = "0.3"
 md-5 = "0.10"
+sha2 = "0.10"
 toml = "0.8"
 serde_yaml = "0.9"
+dirs = "6"
 tempfile = { version = "3", optional = true }
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 r2d2 = { version = "0.8", optional = true }

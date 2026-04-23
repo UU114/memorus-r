@@ -81,6 +81,7 @@ mod tests {
             memory_category: MemoryCategory::General,
             metadata: HashMap::new(),
             embedding: None,
+            sources: Vec::new(),
         }
     }
 

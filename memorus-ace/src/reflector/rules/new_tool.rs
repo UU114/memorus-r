@@ -70,6 +70,8 @@ mod tests {
             assistant_response: assistant.to_string(),
             tool_calls: tools.into_iter().map(String::from).collect(),
             timestamp: Utc::now(),
+            conversation_id: None,
+            turn_offset: None,
         }
     }
 

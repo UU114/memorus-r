@@ -9,7 +9,8 @@ use std::sync::LazyLock;
 
 use regex::RegexSet;
 
-use memorus_core::models::{KnowledgeType, Section};
+use memorus_core::models::{KnowledgeType, Section, SourceRef};
+use memorus_core::purpose::{apply_purpose, PoolPurpose};
 
 use crate::reflector::rules::{DetectedPattern, InteractionEvent};
 
@@ -28,6 +29,11 @@ pub struct ScoredCandidate {
     pub related_tools: Vec<String>,
     pub key_entities: Vec<String>,
     pub rule_name: String,
+    /// References to the original conversation turns; populated from
+    /// [`InteractionEvent::conversation_id`] and
+    /// [`InteractionEvent::turn_offset`] when both are present. Empty
+    /// otherwise (ad-hoc ingestion, manual `learn`, etc.).
+    pub sources: Vec<SourceRef>,
 }
 
 // ---------------------------------------------------------------------------
@@ -39,6 +45,10 @@ pub struct ScoredCandidate {
 pub struct Stage2Scorer {
     threshold: u8,
     distill_bonus: f64,
+    /// Optional pool purpose. When present, scores are adjusted via
+    /// [`apply_purpose`] before threshold filtering so excluded topics
+    /// can drop below `threshold` and get filtered out.
+    purpose: Option<PoolPurpose>,
 }
 
 impl Default for Stage2Scorer {
@@ -46,6 +56,7 @@ impl Default for Stage2Scorer {
         Self {
             threshold: 30,
             distill_bonus: 0.0,
+            purpose: None,
         }
     }
 }
@@ -56,7 +67,22 @@ impl Stage2Scorer {
         Self {
             threshold,
             distill_bonus,
+            purpose: None,
         }
+    }
+
+    /// Create a scorer wired to a pool purpose (STORY-R098).
+    pub fn with_purpose(threshold: u8, distill_bonus: f64, purpose: PoolPurpose) -> Self {
+        Self {
+            threshold,
+            distill_bonus,
+            purpose: Some(purpose),
+        }
+    }
+
+    /// Attach (or replace) the pool purpose on an existing scorer.
+    pub fn set_purpose(&mut self, purpose: Option<PoolPurpose>) {
+        self.purpose = purpose;
     }
 
     /// Score and classify a batch of detected patterns, filtering those below
@@ -72,7 +98,13 @@ impl Stage2Scorer {
             .into_iter()
             .filter_map(|p| {
                 let density = compute_density(&combined);
-                let raw = p.base_score as f64 * (0.6 + 0.4 * density / 100.0) + self.distill_bonus;
+                let mut raw =
+                    p.base_score as f64 * (0.6 + 0.4 * density / 100.0) + self.distill_bonus;
+                // Apply purpose-driven adjustment BEFORE threshold filtering
+                // so excluded topics can actually be filtered out.
+                if let Some(purpose) = self.purpose.as_ref() {
+                    raw = apply_purpose(raw, &combined, Some(purpose));
+                }
                 let score = raw.clamp(0.0, 100.0) as u8;
 
                 if score < self.threshold {
@@ -96,6 +128,8 @@ impl Stage2Scorer {
                     }
                 }
 
+                let sources = build_sources_from_event(event);
+
                 Some(ScoredCandidate {
                     knowledge_type: p.knowledge_type,
                     section,
@@ -105,10 +139,43 @@ impl Stage2Scorer {
                     related_tools: tools,
                     key_entities: entities,
                     rule_name: p.rule_name,
+                    sources,
                 })
             })
             .collect()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Source tracking
+// ---------------------------------------------------------------------------
+
+/// Build a single-element [`SourceRef`] list from an event when the caller
+/// tracks conversation identity. Returns an empty Vec when the event has no
+/// `conversation_id`, matching the Python behavior in
+/// `BulletDistiller._build_sources`.
+fn build_sources_from_event(event: &InteractionEvent) -> Vec<SourceRef> {
+    let conversation_id = match event.conversation_id.as_ref() {
+        Some(id) if !id.is_empty() => id.clone(),
+        _ => return Vec::new(),
+    };
+
+    let (role, turn_text) = if !event.assistant_response.is_empty() {
+        ("assistant", event.assistant_response.as_str())
+    } else {
+        ("user", event.user_message.as_str())
+    };
+
+    let turn_hash = SourceRef::compute_turn_hash(turn_text);
+    let turn_offset = event.turn_offset.unwrap_or(0);
+
+    vec![SourceRef {
+        conversation_id,
+        turn_hash,
+        turn_offset,
+        timestamp: event.timestamp,
+        role: role.to_string(),
+    }]
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +345,8 @@ mod tests {
             assistant_response: assistant.to_string(),
             tool_calls: tools.into_iter().map(String::from).collect(),
             timestamp: Utc::now(),
+            conversation_id: None,
+            turn_offset: None,
         }
     }
 
@@ -623,6 +692,50 @@ mod tests {
         assert!(results.is_empty());
     }
 
+    // -- Sources propagation from InteractionEvent ----------------------------
+
+    #[test]
+    fn test_build_sources_empty_when_no_conversation_id() {
+        let event = make_event("u", "a", vec![]);
+        let sources = build_sources_from_event(&event);
+        assert!(sources.is_empty());
+    }
+
+    #[test]
+    fn test_build_sources_from_event_with_conversation_id() {
+        let mut event = make_event("user q", "assistant a", vec![]);
+        event.conversation_id = Some("conv-xyz".to_string());
+        event.turn_offset = Some(3);
+        let sources = build_sources_from_event(&event);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].conversation_id, "conv-xyz");
+        assert_eq!(sources[0].turn_offset, 3);
+        assert_eq!(sources[0].role, "assistant");
+    }
+
+    #[test]
+    fn test_build_sources_default_offset_is_zero() {
+        let mut event = make_event("user q", "assistant a", vec![]);
+        event.conversation_id = Some("conv-xyz".to_string());
+        event.turn_offset = None;
+        let sources = build_sources_from_event(&event);
+        assert_eq!(sources[0].turn_offset, 0);
+    }
+
+    #[test]
+    fn test_scored_candidate_includes_sources() {
+        let scorer = Stage2Scorer::new(0, 0.0);
+        let mut event = make_event("question", "answer", vec![]);
+        event.conversation_id = Some("c1".to_string());
+        event.turn_offset = Some(2);
+        let pattern = make_pattern("rule", 50);
+        let results = scorer.score(vec![pattern], &event);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].sources.len(), 1);
+        assert_eq!(results[0].sources[0].conversation_id, "c1");
+        assert_eq!(results[0].sources[0].turn_offset, 2);
+    }
+
     #[test]
     fn test_scorer_multiple_patterns() {
         let scorer = Stage2Scorer::new(0, 0.0);
@@ -665,5 +778,63 @@ mod tests {
         pattern.code_ratio = 0.42;
         let results = scorer.score(vec![pattern], &event);
         assert!((results[0].code_ratio - 0.42).abs() < f64::EPSILON);
+    }
+
+    // -- Purpose integration (STORY-R098) -----------------------------------
+
+    #[test]
+    fn test_purpose_keyword_boost_applied() {
+        let purpose = PoolPurpose {
+            keywords: vec!["rust".into(), "async".into()],
+            ..Default::default()
+        };
+        let scorer_no = Stage2Scorer::new(0, 0.0);
+        let scorer_with = Stage2Scorer::with_purpose(0, 0.0, purpose);
+
+        // All unique tokens → density 100 → multiplier 1.0
+        let event = make_event(
+            "alpha bravo charlie rust",
+            "delta echo foxtrot async",
+            vec![],
+        );
+        let pattern = make_pattern("test", 50);
+
+        let r1 = scorer_no.score(vec![pattern.clone()], &event);
+        let r2 = scorer_with.score(vec![pattern], &event);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r2.len(), 1);
+        // With boost, score should be strictly higher.
+        assert!(r2[0].instructivity_score > r1[0].instructivity_score);
+    }
+
+    #[test]
+    fn test_purpose_excluded_penalty_filters_below_threshold() {
+        let purpose = PoolPurpose {
+            excluded_topics: vec!["frontend".into()],
+            ..Default::default()
+        };
+        // Threshold 30 — penalized score should drop below it.
+        let scorer = Stage2Scorer::with_purpose(30, 0.0, purpose);
+        let event = make_event(
+            "frontend design tips",
+            "polish the ui components",
+            vec![],
+        );
+        let pattern = make_pattern("test", 80);
+        let results = scorer.score(vec![pattern], &event);
+        // 80 * ~0.6-1.0 density * 0.3 penalty ≈ <= 24, below threshold 30.
+        assert!(results.is_empty(), "exclusion should push score below threshold");
+    }
+
+    #[test]
+    fn test_purpose_none_equivalent_to_no_purpose() {
+        let mut scorer_a = Stage2Scorer::new(0, 0.0);
+        scorer_a.set_purpose(None);
+        let scorer_b = Stage2Scorer::new(0, 0.0);
+        let event = make_event("alpha bravo", "charlie delta", vec![]);
+        let p = make_pattern("t", 60);
+        let ra = scorer_a.score(vec![p.clone()], &event);
+        let rb = scorer_b.score(vec![p], &event);
+        assert_eq!(ra[0].instructivity_score, rb[0].instructivity_score);
     }
 }

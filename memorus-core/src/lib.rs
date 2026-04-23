@@ -12,4 +12,5 @@ pub mod history;
 pub mod import_export;
 pub mod memory;
 pub mod models;
+pub mod purpose;
 pub mod traits;

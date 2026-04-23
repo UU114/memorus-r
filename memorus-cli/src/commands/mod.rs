@@ -7,6 +7,7 @@ pub mod forget;
 pub mod import_cmd;
 pub mod learn;
 pub mod list;
+pub mod purpose;
 pub mod search;
 pub mod status;
 pub mod sweep;
@@ -54,6 +55,10 @@ pub async fn dispatch(cmd: &Commands, _config: &MemorusConfig) -> anyhow::Result
                 top,
                 json,
             } => team::run_nominate(hash.as_deref(), query.as_deref(), *top, *json).await,
+            TeamCommand::Export { scope, out } => {
+                team::run_export(scope.as_deref(), out.as_deref()).await
+            }
         },
+        Commands::Purpose { command } => purpose::run(command).await,
     }
 }

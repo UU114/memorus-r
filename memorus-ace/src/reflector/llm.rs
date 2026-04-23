@@ -132,6 +132,7 @@ impl LlmBulletRaw {
             memory_category: memorus_core::models::MemoryCategory::General,
             metadata,
             embedding: None,
+            sources: Vec::new(),
         }
     }
 }

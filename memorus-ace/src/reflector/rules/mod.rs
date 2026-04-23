@@ -28,6 +28,13 @@ pub struct InteractionEvent {
     pub assistant_response: String,
     pub tool_calls: Vec<String>,
     pub timestamp: chrono::DateTime<chrono::Utc>,
+    /// Optional conversation identifier used to populate [`SourceRef`]s
+    /// downstream. `None` means the caller is not tracking conversations
+    /// (e.g., ad-hoc CLI ingestion); distillation yields empty sources.
+    pub conversation_id: Option<String>,
+    /// Optional turn offset within the conversation (0-based). When
+    /// `conversation_id` is set but this is `None`, offset defaults to 0.
+    pub turn_offset: Option<u32>,
 }
 
 /// The output produced when a [`PatternRule`] matches an event.

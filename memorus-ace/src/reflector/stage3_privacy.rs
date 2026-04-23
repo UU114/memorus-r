@@ -4,7 +4,7 @@
 //! `content_hint` via the [`PrivacyEngine`], producing
 //! [`SanitizedCandidate`]s.
 
-use memorus_core::models::{KnowledgeType, Section};
+use memorus_core::models::{KnowledgeType, Section, SourceRef};
 
 use crate::privacy::types::FilteredItem;
 use crate::privacy::PrivacyEngine;
@@ -24,6 +24,8 @@ pub struct SanitizedCandidate {
     pub rule_name: String,
     /// PII items that were redacted from the original content hint.
     pub filtered_items: Vec<FilteredItem>,
+    /// Conversation-turn references carried forward from Stage 2.
+    pub sources: Vec<SourceRef>,
 }
 
 /// Run Stage 3 on a batch of scored candidates, sanitizing PII in each
@@ -46,6 +48,7 @@ pub fn sanitize_candidates(
                 key_entities: c.key_entities,
                 rule_name: c.rule_name,
                 filtered_items: result.filtered,
+                sources: c.sources,
             }
         })
         .collect()
@@ -69,6 +72,7 @@ mod tests {
             related_tools: vec!["cargo".to_string()],
             key_entities: vec!["MyStruct".to_string()],
             rule_name: "test_rule".to_string(),
+            sources: Vec::new(),
         }
     }
 

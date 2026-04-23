@@ -30,3 +30,11 @@ path = "tests/team_e2e.rs"
 [[test]]
 name = "team_advanced_e2e"
 path = "tests/team_advanced_e2e.rs"
+
+[[test]]
+name = "cross_lang_parity"
+path = "tests/cross_lang_parity.rs"
+
+[[test]]
+name = "cross_lang_file_dump"
+path = "tests/cross_lang_file_dump.rs"

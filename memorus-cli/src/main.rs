@@ -127,6 +127,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: TeamCommand,
     },
+
+    /// Manage pool Purpose (.ace/purpose.md)
+    Purpose {
+        #[command(subcommand)]
+        command: commands::purpose::PurposeCommand,
+    },
 }
 
 /// Team subcommands for team memory management.
@@ -159,6 +165,15 @@ pub enum TeamCommand {
         /// Output as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Export team playbook to `.ace/playbook.jsonl` + `.ace/index.md`
+    Export {
+        /// Playbook scope (e.g. `team:backend`)
+        #[arg(long)]
+        scope: Option<String>,
+        /// Output directory (defaults to `.ace`)
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -568,6 +583,46 @@ mod tests {
                     assert!(!*json);
                 }
                 _ => panic!("Expected Nominate"),
+            },
+            _ => panic!("Expected Team command"),
+        }
+    }
+
+    #[cfg(feature = "team")]
+    #[test]
+    fn test_cli_team_export_defaults() {
+        let cli = Cli::parse_from(["memorus-r", "team", "export"]);
+        match &cli.command {
+            Commands::Team { command } => match command {
+                TeamCommand::Export { scope, out } => {
+                    assert!(scope.is_none());
+                    assert!(out.is_none());
+                }
+                _ => panic!("Expected Export"),
+            },
+            _ => panic!("Expected Team command"),
+        }
+    }
+
+    #[cfg(feature = "team")]
+    #[test]
+    fn test_cli_team_export_args() {
+        let cli = Cli::parse_from([
+            "memorus-r",
+            "team",
+            "export",
+            "--scope",
+            "team:backend",
+            "--out",
+            "/tmp/ace",
+        ]);
+        match &cli.command {
+            Commands::Team { command } => match command {
+                TeamCommand::Export { scope, out } => {
+                    assert_eq!(scope.as_deref(), Some("team:backend"));
+                    assert_eq!(out.as_deref(), Some(std::path::Path::new("/tmp/ace")));
+                }
+                _ => panic!("Expected Export"),
             },
             _ => panic!("Expected Team command"),
         }

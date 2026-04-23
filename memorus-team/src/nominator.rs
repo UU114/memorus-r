@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use memorus_core::error::MemoryError;
 use memorus_core::models::bullet::BulletMetadata;
+use memorus_core::purpose::{
+    cosine_similarity, purpose_text_for_embedding, tokenize, tokens_contain, PoolPurpose,
+};
 use memorus_core::traits::llm_provider::LlmProvider;
 
 use crate::redactor::{Redactor, RedactorConfig, ReviewCallback};
@@ -244,6 +247,88 @@ impl Nominator {
     pub fn load_never_nominate(&mut self, hashes: Vec<String>) {
         self.never_nominate.extend(hashes);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Purpose-based nomination gate (STORY-R098)
+// ---------------------------------------------------------------------------
+
+/// Callable that embeds a single string into a dense vector. Provided by
+/// callers so the nominator does not depend on a specific embedding backend.
+pub type PurposeEmbedFn<'a> = &'a dyn Fn(&str) -> Vec<f32>;
+
+/// Decide whether a local bullet is a plausible nomination for a team pool.
+///
+/// Computes `cosine(bullet.embedding, embed(team_purpose.intent_body + keywords))`
+/// via the provided `embed_fn` and returns `true` iff the similarity is
+/// above `threshold_override` (or `team_purpose.nominate_threshold` if the
+/// override is `None`).
+///
+/// Fallbacks (never panics):
+///   - `team_purpose` is `None` or empty → accept (`true`).
+///   - `bullet.embedding` missing / dimension mismatch / `embed_fn` `None` →
+///     Unicode token-overlap fallback: any keyword hit accepts; otherwise
+///     `intent_body` token overlap ratio must meet the threshold.
+pub fn should_nominate(
+    bullet: &BulletMetadata,
+    team_purpose: Option<&PoolPurpose>,
+    embed_fn: Option<PurposeEmbedFn<'_>>,
+    threshold_override: Option<f64>,
+) -> bool {
+    let Some(purpose) = team_purpose else {
+        // No purpose signal → do not block.
+        return true;
+    };
+    if purpose.is_empty() {
+        return true;
+    }
+
+    let threshold = threshold_override.unwrap_or(purpose.nominate_threshold);
+
+    // Embedding-based cosine similarity path.
+    if let Some(bullet_emb) = bullet.embedding.as_ref() {
+        if let Some(embed) = embed_fn {
+            let purpose_text = purpose_text_for_embedding(purpose);
+            if !purpose_text.is_empty() {
+                let purpose_emb = embed(&purpose_text);
+                if purpose_emb.len() == bullet_emb.len() && !purpose_emb.is_empty() {
+                    let a: Vec<f64> = bullet_emb.iter().map(|x| *x as f64).collect();
+                    let b: Vec<f64> = purpose_emb.iter().map(|x| *x as f64).collect();
+                    let sim = cosine_similarity(&a, &b);
+                    tracing::debug!(
+                        cosine = sim,
+                        threshold = threshold,
+                        "should_nominate: cosine decision"
+                    );
+                    return sim >= threshold;
+                }
+            }
+        }
+    }
+
+    // Token-overlap fallback.
+    let content_tokens = tokenize(&bullet.content);
+    if content_tokens.is_empty() {
+        return false;
+    }
+    if tokens_contain(&purpose.keywords, &content_tokens) {
+        return true;
+    }
+    let intent_tokens = tokenize(&purpose.intent_body);
+    if intent_tokens.is_empty() {
+        return false;
+    }
+    let overlap = intent_tokens
+        .iter()
+        .filter(|t| content_tokens.contains(*t))
+        .count() as f64
+        / intent_tokens.len() as f64;
+    tracing::debug!(
+        overlap = overlap,
+        threshold = threshold,
+        "should_nominate: token-overlap fallback"
+    );
+    overlap >= threshold
 }
 
 // ---------------------------------------------------------------------------
@@ -634,6 +719,85 @@ mod tests {
         assert_eq!(deserialized.category, "Commands");
         assert!((deserialized.original_score - 95.0).abs() < f64::EPSILON);
         assert_eq!(deserialized.recall_count, 20);
+    }
+
+    // -- should_nominate (STORY-R098) ---------------------------------------
+
+    fn bullet_with_embedding(content: &str, emb: Vec<f32>) -> BulletMetadata {
+        let mut b = BulletMetadata::new(content.to_string());
+        b.embedding = Some(emb);
+        b
+    }
+
+    #[test]
+    fn should_nominate_accepts_when_purpose_none() {
+        let bullet = make_bullet("anything", 80, 10);
+        assert!(should_nominate(&bullet, None, None, None));
+    }
+
+    #[test]
+    fn should_nominate_accepts_when_purpose_empty() {
+        let bullet = make_bullet("anything", 80, 10);
+        let p = PoolPurpose::default();
+        assert!(should_nominate(&bullet, Some(&p), None, None));
+    }
+
+    #[test]
+    fn should_nominate_cosine_above_threshold() {
+        let bullet = bullet_with_embedding("Rust perf tricks", vec![1.0, 0.0, 0.0]);
+        let purpose = PoolPurpose {
+            intent_body: "Rust pool".into(),
+            keywords: vec!["rust".into()],
+            nominate_threshold: 0.9,
+            ..Default::default()
+        };
+        let embed_fn: &dyn Fn(&str) -> Vec<f32> = &|_t| vec![1.0, 0.0, 0.0];
+        assert!(should_nominate(&bullet, Some(&purpose), Some(embed_fn), None));
+    }
+
+    #[test]
+    fn should_nominate_cosine_below_threshold() {
+        let bullet = bullet_with_embedding("Rust perf tricks", vec![1.0, 0.0]);
+        let purpose = PoolPurpose {
+            intent_body: "Rust pool".into(),
+            nominate_threshold: 0.9,
+            ..Default::default()
+        };
+        let embed_fn: &dyn Fn(&str) -> Vec<f32> = &|_t| vec![0.0, 1.0];
+        assert!(!should_nominate(&bullet, Some(&purpose), Some(embed_fn), None));
+    }
+
+    #[test]
+    fn should_nominate_fallback_keyword_hit() {
+        let bullet = make_bullet("Rust async runtime tips", 80, 10);
+        let purpose = PoolPurpose {
+            keywords: vec!["rust".into()],
+            intent_body: "backend".into(),
+            ..Default::default()
+        };
+        assert!(should_nominate(&bullet, Some(&purpose), None, None));
+    }
+
+    #[test]
+    fn should_nominate_fallback_token_overlap_passes() {
+        let bullet = make_bullet("backend service deploy", 80, 10);
+        let purpose = PoolPurpose {
+            intent_body: "backend service".into(),
+            nominate_threshold: 0.5,
+            ..Default::default()
+        };
+        assert!(should_nominate(&bullet, Some(&purpose), None, None));
+    }
+
+    #[test]
+    fn should_nominate_fallback_rejects_no_overlap() {
+        let bullet = make_bullet("frontend ui tweaks", 80, 10);
+        let purpose = PoolPurpose {
+            keywords: vec!["rust".into()],
+            intent_body: "backend service".into(),
+            ..Default::default()
+        };
+        assert!(!should_nominate(&bullet, Some(&purpose), None, None));
     }
 
     // -- push_nomination stub --

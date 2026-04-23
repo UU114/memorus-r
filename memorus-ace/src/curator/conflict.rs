@@ -288,6 +288,7 @@ mod tests {
             memory_category: memorus_core::models::MemoryCategory::General,
             metadata: HashMap::new(),
             embedding: None,
+            sources: Vec::new(),
         }
     }
 

@@ -11,7 +11,7 @@ pub mod dedup;
 
 use std::collections::HashSet;
 
-use memorus_core::models::BulletMetadata;
+use memorus_core::models::{merge_sources, BulletMetadata};
 use uuid::Uuid;
 
 use crate::reflector::stage4_distill::CandidateBullet;
@@ -233,6 +233,7 @@ impl Curator {
         let tags = merge_string_vecs(&candidate.tags, &existing.tags);
         let related_tools = merge_string_vecs(&candidate.related_tools, &existing.related_tools);
         let key_entities = merge_string_vecs(&candidate.key_entities, &existing.key_entities);
+        let sources = merge_sources(&existing.sources, &candidate.sources);
 
         CandidateBullet {
             content,
@@ -249,6 +250,7 @@ impl Curator {
             memory_category: candidate.memory_category.clone(),
             metadata: candidate.metadata.clone(),
             embedding: candidate.embedding.clone(),
+            sources,
         }
     }
 }
@@ -424,6 +426,7 @@ mod tests {
             memory_category: MemoryCategory::General,
             metadata: HashMap::new(),
             embedding: None,
+            sources: Vec::new(),
         }
     }
 
@@ -704,6 +707,91 @@ mod tests {
         assert!(merged.contains(&"wasm".to_string()));
         assert!(merged.contains(&"tokio".to_string()));
         assert_eq!(merged.len(), 3);
+    }
+
+    // -- Source tracking ------------------------------------------------------
+
+    fn test_src(conv: &str, offset: u32, seconds: i64) -> memorus_core::models::SourceRef {
+        use chrono::{TimeZone, Utc};
+        memorus_core::models::SourceRef {
+            conversation_id: conv.to_string(),
+            turn_hash: memorus_core::models::SourceRef::compute_turn_hash(&format!(
+                "{conv}:{offset}"
+            )),
+            turn_offset: offset,
+            timestamp: Utc
+                .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+                .unwrap()
+                + chrono::Duration::seconds(seconds),
+            role: "assistant".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_merge_unions_sources_dedup_and_sort() {
+        let curator = Curator::default();
+        let mut candidate = make_candidate("content");
+        candidate.sources = vec![
+            test_src("c1", 0, 10),
+            test_src("c1", 1, 20),
+        ];
+        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+
+        let mut existing = make_existing("content");
+        existing.sources = vec![
+            test_src("c1", 0, 10), // duplicate of candidate
+            test_src("c2", 0, 5),
+        ];
+        existing.embedding = Some(vec![1.0, 0.0, 0.0]);
+
+        let result = curator.curate(vec![candidate], &[existing]);
+        assert_eq!(result.to_merge.len(), 1);
+        let merged = &result.to_merge[0].merged_bullet.sources;
+        assert_eq!(merged.len(), 3);
+        // Sorted ascending by timestamp
+        let mut prev = merged[0].timestamp;
+        for s in merged.iter().skip(1) {
+            assert!(s.timestamp >= prev);
+            prev = s.timestamp;
+        }
+    }
+
+    #[test]
+    fn test_merge_preserves_existing_sources_when_candidate_empty() {
+        let curator = Curator::default();
+        let mut candidate = make_candidate("content");
+        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+
+        let mut existing = make_existing("content");
+        existing.sources = vec![test_src("c1", 0, 10)];
+        existing.embedding = Some(vec![1.0, 0.0, 0.0]);
+
+        let result = curator.curate(vec![candidate], &[existing]);
+        assert_eq!(result.to_merge.len(), 1);
+        assert_eq!(result.to_merge[0].merged_bullet.sources.len(), 1);
+    }
+
+    #[test]
+    fn test_merge_caps_sources_at_50() {
+        let curator = Curator::default();
+        let mut candidate = make_candidate("content");
+        candidate.sources = (0..30)
+            .map(|i| test_src(&format!("c-{i:03}"), 0, i as i64))
+            .collect();
+        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+
+        let mut existing = make_existing("content");
+        existing.sources = (0..40)
+            .map(|i| test_src(&format!("d-{i:03}"), 0, 1000 + i as i64))
+            .collect();
+        existing.embedding = Some(vec![1.0, 0.0, 0.0]);
+
+        let result = curator.curate(vec![candidate], &[existing]);
+        assert_eq!(result.to_merge.len(), 1);
+        assert_eq!(
+            result.to_merge[0].merged_bullet.sources.len(),
+            memorus_core::models::SOURCES_CAP
+        );
     }
 
     // -- Conflict detection integrated into curate ----------------------------

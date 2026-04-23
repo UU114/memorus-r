@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 // --- Enums ---
@@ -68,6 +69,86 @@ pub enum MemoryCategory {
     General,
 }
 
+// --- SourceRef ---
+
+/// Maximum number of [`SourceRef`] items retained per [`BulletMetadata`].
+/// When the merged list exceeds this limit, [`merge_sources`] keeps the
+/// earliest `SOURCES_CAP / 2` plus the latest `SOURCES_CAP / 2`.
+pub const SOURCES_CAP: usize = 50;
+
+/// Immutable pointer to the original conversation turn that produced a Bullet.
+///
+/// The combination `(conversation_id, turn_offset)` uniquely identifies a
+/// turn within a conversation; `turn_hash` is a content-address allowing
+/// later verification and cross-workspace lookups.
+///
+/// The JSON shape is stable and matches the Python `SourceRef` in
+/// `memorus.core.types.SourceRef` (same keys, same order, same semantics).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct SourceRef {
+    pub conversation_id: String,
+    /// SHA256 hex digest, first 16 chars.
+    pub turn_hash: String,
+    pub turn_offset: u32,
+    pub timestamp: DateTime<Utc>,
+    /// `"user"` | `"assistant"`.
+    pub role: String,
+}
+
+impl SourceRef {
+    /// Compute the canonical 16-char SHA256 prefix used for [`SourceRef::turn_hash`].
+    ///
+    /// Matches `SourceRef.compute_turn_hash` on the Python side byte-for-byte.
+    pub fn compute_turn_hash(text: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(text.as_bytes());
+        let out = hasher.finalize();
+        let full = format!("{out:x}");
+        full[..16].to_string()
+    }
+}
+
+/// Merge two [`SourceRef`] lists with the exact semantics of the Python side:
+///
+/// 1. Dedup by `(conversation_id, turn_offset)` — first occurrence wins.
+/// 2. Sort ascending by `timestamp`.
+/// 3. If the result length exceeds `cap`, keep the earliest `cap / 2` and
+///    the latest `cap / 2`.
+///
+/// The default cap is [`SOURCES_CAP`].
+pub fn merge_sources(a: &[SourceRef], b: &[SourceRef]) -> Vec<SourceRef> {
+    merge_sources_with_cap(a, b, SOURCES_CAP)
+}
+
+/// Merge variant with an explicit cap (primarily useful for testing).
+pub fn merge_sources_with_cap(
+    a: &[SourceRef],
+    b: &[SourceRef],
+    cap: usize,
+) -> Vec<SourceRef> {
+    let mut seen: HashSet<(String, u32)> = HashSet::new();
+    let mut merged: Vec<SourceRef> = Vec::with_capacity(a.len() + b.len());
+    for src in a.iter().chain(b.iter()) {
+        let key = (src.conversation_id.clone(), src.turn_offset);
+        if seen.insert(key) {
+            merged.push(src.clone());
+        }
+    }
+
+    merged.sort_by(|x, y| x.timestamp.cmp(&y.timestamp));
+
+    if merged.len() > cap {
+        let half = cap / 2;
+        let tail_start = merged.len() - half;
+        let mut capped: Vec<SourceRef> = merged[..half].to_vec();
+        capped.extend_from_slice(&merged[tail_start..]);
+        capped
+    } else {
+        merged
+    }
+}
+
 // --- BulletMetadata ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +185,11 @@ pub struct BulletMetadata {
     pub updated_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding: Option<Vec<f32>>,
+    /// Immutable references to the original conversation turns that
+    /// produced this Bullet. Defaults to an empty list for legacy JSONL
+    /// (pre-STORY-R092) and manually-inserted bullets.
+    #[serde(default)]
+    pub sources: Vec<SourceRef>,
 }
 
 impl Default for BulletMetadata {
@@ -137,6 +223,7 @@ impl Default for BulletMetadata {
             created_at: now,
             updated_at: now,
             embedding: None,
+            sources: Vec::new(),
         }
     }
 }
@@ -376,5 +463,256 @@ mod tests {
         let deserialized: MemoryCategory =
             serde_json::from_str(r#""reference""#).unwrap();
         assert_eq!(deserialized, MemoryCategory::Reference);
+    }
+
+    // -- SourceRef + merge_sources ------------------------------------------
+
+    fn src(conv: &str, offset: u32, seconds: i64) -> SourceRef {
+        let base = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        SourceRef {
+            conversation_id: conv.to_string(),
+            turn_hash: SourceRef::compute_turn_hash(&format!("{conv}:{offset}")),
+            turn_offset: offset,
+            timestamp: base + chrono::Duration::seconds(seconds),
+            role: "assistant".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_source_ref_turn_hash_is_16_hex() {
+        let h = SourceRef::compute_turn_hash("hello world");
+        assert_eq!(h.len(), 16);
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn test_source_ref_turn_hash_matches_sha256_prefix() {
+        // Match Python: hashlib.sha256(b"hello").hexdigest()[:16]
+        let h = SourceRef::compute_turn_hash("hello");
+        assert_eq!(h, "2cf24dba5fb0a30e");
+    }
+
+    #[test]
+    fn test_source_ref_serde_roundtrip() {
+        let s = src("conv-1", 3, 10);
+        let json = serde_json::to_string(&s).expect("serialize");
+        let restored: SourceRef = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(s, restored);
+    }
+
+    #[test]
+    fn test_source_ref_json_keys() {
+        let s = src("conv-1", 2, 7);
+        let val: serde_json::Value = serde_json::to_value(&s).unwrap();
+        let obj = val.as_object().unwrap();
+        // Must match Python key set exactly
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "conversation_id",
+                "role",
+                "timestamp",
+                "turn_hash",
+                "turn_offset",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_merge_sources_empty() {
+        assert!(merge_sources(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn test_merge_sources_dedup_by_conv_and_offset() {
+        let a = vec![src("c1", 0, 0), src("c1", 1, 1)];
+        let b = vec![src("c1", 0, 5), src("c2", 0, 2)];
+        let merged = merge_sources(&a, &b);
+        assert_eq!(merged.len(), 3);
+        let keys: std::collections::HashSet<(String, u32)> = merged
+            .iter()
+            .map(|s| (s.conversation_id.clone(), s.turn_offset))
+            .collect();
+        assert!(keys.contains(&("c1".to_string(), 0)));
+        assert!(keys.contains(&("c1".to_string(), 1)));
+        assert!(keys.contains(&("c2".to_string(), 0)));
+    }
+
+    #[test]
+    fn test_merge_sources_sorted_ascending_by_timestamp() {
+        let a = vec![src("c1", 2, 30), src("c1", 0, 10)];
+        let b = vec![src("c2", 0, 20)];
+        let merged = merge_sources(&a, &b);
+        let mut prev = merged[0].timestamp;
+        for s in merged.iter().skip(1) {
+            assert!(s.timestamp >= prev);
+            prev = s.timestamp;
+        }
+    }
+
+    #[test]
+    fn test_merge_sources_first_occurrence_wins() {
+        let a = vec![SourceRef {
+            role: "user".to_string(),
+            ..src("c1", 0, 0)
+        }];
+        let b = vec![SourceRef {
+            role: "assistant".to_string(),
+            ..src("c1", 0, 99)
+        }];
+        let merged = merge_sources(&a, &b);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].role, "user");
+    }
+
+    #[test]
+    fn test_merge_sources_cap_keeps_earliest_25_and_latest_25() {
+        let items: Vec<SourceRef> = (0..60)
+            .map(|i| src(&format!("c-{i:03}"), 0, i as i64))
+            .collect();
+        let merged = merge_sources(&items, &[]);
+        assert_eq!(merged.len(), SOURCES_CAP);
+        // earliest 25
+        for (idx, s) in merged.iter().take(25).enumerate() {
+            assert_eq!(s.conversation_id, format!("c-{idx:03}"));
+        }
+        // latest 25
+        for (idx, s) in merged.iter().skip(25).enumerate() {
+            assert_eq!(s.conversation_id, format!("c-{:03}", 35 + idx));
+        }
+    }
+
+    #[test]
+    fn test_merge_sources_under_cap_preserves_all() {
+        let items: Vec<SourceRef> = (0..10)
+            .map(|i| src(&format!("c-{i}"), 0, i as i64))
+            .collect();
+        let merged = merge_sources(&items, &[]);
+        assert_eq!(merged.len(), 10);
+    }
+
+    // -- BulletMetadata.sources ---------------------------------------------
+
+    #[test]
+    fn test_bullet_metadata_default_has_empty_sources() {
+        let b = BulletMetadata::default();
+        assert!(b.sources.is_empty());
+    }
+
+    #[test]
+    fn test_bullet_metadata_with_sources_roundtrip() {
+        let mut b = BulletMetadata::new("hello".to_string());
+        b.sources.push(src("c1", 0, 0));
+        b.sources.push(src("c1", 1, 1));
+        let json = serde_json::to_string(&b).expect("serialize");
+        let r: BulletMetadata = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(r.sources.len(), 2);
+        assert_eq!(r.sources[0].conversation_id, "c1");
+    }
+
+    #[test]
+    fn test_bullet_metadata_backward_compat_no_sources_field() {
+        // Legacy JSONL row written before STORY-R092.
+        let json_str = r#"{
+            "id": "550e8400-e29b-41d4-a716-446655440000",
+            "content": "legacy row",
+            "hash": "abc",
+            "section": "general",
+            "knowledge_type": "method",
+            "instructivity_score": 50,
+            "recall_count": 0,
+            "last_recall": null,
+            "decay_weight": 1.0,
+            "related_tools": [],
+            "related_files": [],
+            "key_entities": [],
+            "tags": [],
+            "distilled_rule": null,
+            "source_type": "interaction",
+            "scope": "global",
+            "schema_version": 1,
+            "incompatible_tags": [],
+            "metadata": {},
+            "user_id": null,
+            "agent_id": null,
+            "run_id": null,
+            "created_at": "2026-03-16T00:00:00Z",
+            "updated_at": "2026-03-16T00:00:00Z"
+        }"#;
+        let b: BulletMetadata =
+            serde_json::from_str(json_str).expect("legacy JSONL must load");
+        assert!(b.sources.is_empty());
+    }
+
+    #[test]
+    fn test_source_ref_matches_python_wire_format() {
+        // Produced by Python:
+        //   SourceRef(conversation_id='conv-xyz', turn_hash='b94d27b9934d3e08',
+        //             turn_offset=7,
+        //             timestamp=datetime(2026, 4, 23, tzinfo=timezone.utc),
+        //             role='assistant').model_dump_json()
+        let py_json = r#"{"conversation_id":"conv-xyz","turn_hash":"b94d27b9934d3e08","turn_offset":7,"timestamp":"2026-04-23T00:00:00Z","role":"assistant"}"#;
+        let parsed: SourceRef = serde_json::from_str(py_json).expect("Python -> Rust parse");
+        assert_eq!(parsed.conversation_id, "conv-xyz");
+        assert_eq!(parsed.turn_offset, 7);
+        assert_eq!(parsed.role, "assistant");
+        assert_eq!(parsed.turn_hash, "b94d27b9934d3e08");
+
+        // Round trip: Rust -> JSON -> Rust must be stable.
+        let json = serde_json::to_string(&parsed).unwrap();
+        let again: SourceRef = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, again);
+    }
+
+    #[test]
+    fn test_bullet_metadata_python_written_sources_compat() {
+        // Shape produced by Python's `model_dump_json()`:
+        // - "timestamp" is RFC3339 with microseconds and UTC zone
+        // - keys alphabetized or as declared
+        let json_str = r#"{
+            "id": "550e8400-e29b-41d4-a716-446655440000",
+            "content": "hello",
+            "hash": "5d41402abc4b2a76b9719d911017c592",
+            "section": "general",
+            "knowledge_type": "method",
+            "instructivity_score": 50,
+            "recall_count": 0,
+            "last_recall": null,
+            "decay_weight": 1.0,
+            "related_tools": [],
+            "related_files": [],
+            "key_entities": [],
+            "tags": [],
+            "distilled_rule": null,
+            "source_type": "interaction",
+            "scope": "global",
+            "schema_version": 2,
+            "incompatible_tags": [],
+            "metadata": {},
+            "user_id": null,
+            "agent_id": null,
+            "run_id": null,
+            "created_at": "2026-03-16T00:00:00Z",
+            "updated_at": "2026-03-16T00:00:00Z",
+            "sources": [
+                {
+                    "conversation_id": "session-abc",
+                    "turn_hash": "0123456789abcdef",
+                    "turn_offset": 5,
+                    "timestamp": "2026-01-01T00:00:00Z",
+                    "role": "assistant"
+                }
+            ]
+        }"#;
+        let b: BulletMetadata =
+            serde_json::from_str(json_str).expect("python compat");
+        assert_eq!(b.sources.len(), 1);
+        assert_eq!(b.sources[0].conversation_id, "session-abc");
+        assert_eq!(b.sources[0].turn_offset, 5);
+        assert_eq!(b.sources[0].role, "assistant");
     }
 }

@@ -224,6 +224,16 @@ impl GitFallbackStorage {
     pub fn bullet_count(&self) -> usize {
         self.bullets.len()
     }
+
+    /// Read-only access to loaded bullets (used by export/index generation).
+    pub fn bullets(&self) -> &[BulletMetadata] {
+        &self.bullets
+    }
+
+    /// Embedding model fingerprint from the playbook header, if any.
+    pub fn model_fingerprint(&self) -> Option<&str> {
+        self.model_fingerprint.as_deref()
+    }
 }
 
 #[async_trait]

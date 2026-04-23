@@ -24,6 +24,8 @@ fn make_event(user: &str, assistant: &str, tools: Vec<&str>) -> InteractionEvent
         assistant_response: assistant.to_string(),
         tool_calls: tools.into_iter().map(String::from).collect(),
         timestamp: Utc::now(),
+        conversation_id: None,
+        turn_offset: None,
     }
 }
 
@@ -553,6 +555,7 @@ fn test_curator_conflict_detection() {
         memory_category: memorus_core::models::MemoryCategory::General,
         metadata: HashMap::new(),
         embedding: Some(vec![1.0, 0.0, 0.0]),
+        sources: Vec::new(),
     };
 
     let mut existing = BulletMetadata::new("Use unwrap in production code".to_string());

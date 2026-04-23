@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use regex::Regex;
 
-use memorus_core::models::{KnowledgeType, MemoryCategory, Section, SourceType};
+use memorus_core::models::{KnowledgeType, MemoryCategory, Section, SourceRef, SourceType};
 
 use crate::reflector::stage3_privacy::SanitizedCandidate;
 
@@ -41,6 +41,10 @@ pub struct CandidateBullet {
     pub memory_category: MemoryCategory,
     /// Embedding vector slot, initially `None` (populated by Curator).
     pub embedding: Option<Vec<f32>>,
+    /// Immutable references to the original conversation turns that
+    /// produced this candidate. Preserved through the Curator when the
+    /// candidate is merged into an existing bullet.
+    pub sources: Vec<SourceRef>,
 }
 
 // ---------------------------------------------------------------------------
@@ -121,6 +125,7 @@ impl Stage4Distiller {
             memory_category,
             metadata,
             embedding: None,
+            sources: candidate.sources,
         }
     }
 }
@@ -330,6 +335,7 @@ mod tests {
             key_entities: vec!["Reflector".to_string()],
             rule_name: "test_rule".to_string(),
             filtered_items: vec![],
+            sources: Vec::new(),
         }
     }
 
@@ -619,6 +625,36 @@ mod tests {
         let bullet = distiller.distill_one(candidate);
 
         assert_eq!(bullet.source_type, SourceType::Interaction);
+    }
+
+    // -- Sources propagation -------------------------------------------------
+
+    #[test]
+    fn test_sources_propagated_from_sanitized() {
+        use chrono::Utc;
+        use memorus_core::models::SourceRef;
+
+        let distiller = Stage4Distiller::default();
+        let mut candidate = make_sanitized("anything");
+        candidate.sources = vec![SourceRef {
+            conversation_id: "conv-1".to_string(),
+            turn_hash: SourceRef::compute_turn_hash("anything"),
+            turn_offset: 7,
+            timestamp: Utc::now(),
+            role: "assistant".to_string(),
+        }];
+        let bullet = distiller.distill_one(candidate);
+        assert_eq!(bullet.sources.len(), 1);
+        assert_eq!(bullet.sources[0].conversation_id, "conv-1");
+        assert_eq!(bullet.sources[0].turn_offset, 7);
+    }
+
+    #[test]
+    fn test_empty_sources_default() {
+        let distiller = Stage4Distiller::default();
+        let candidate = make_sanitized("anything");
+        let bullet = distiller.distill_one(candidate);
+        assert!(bullet.sources.is_empty());
     }
 
     // -- Helper function unit tests ----------------------------------------

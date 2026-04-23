@@ -82,6 +82,8 @@ mod tests {
             assistant_response: assistant.to_string(),
             tool_calls: vec![],
             timestamp: Utc::now(),
+            conversation_id: None,
+            turn_offset: None,
         }
     }
 
