@@ -247,7 +247,7 @@ async fn handle_search_memory(
     let filter = build_user_filter(input.user_id.as_deref(), None);
 
     let results = memory
-        .search(&input.query, Some(limit), filter, None)
+        .search(&input.query, Some(limit), filter, None, None)
         .await
         .map_err(|e| e.to_string())?;
 

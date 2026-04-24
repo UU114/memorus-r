@@ -35,39 +35,16 @@ pub use sentence_transformer::SentenceTransformerReranker;
 #[cfg(feature = "llm-reranker")]
 pub use llm_reranker::LlmReranker;
 
-use async_trait::async_trait;
 use memorus_core::error::{MemoryError, Result};
 use memorus_core::traits::Embedder;
 use memorus_core::traits::LlmProvider;
+// Re-export the trait and value types from core so downstream crates can
+// keep importing them from `memorus_providers::reranker::*`.
+pub use memorus_core::traits::reranker::{Document, RankedDocument, Reranker};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
-
-/// A document to be reranked.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Document {
-    /// Unique identifier for the document.
-    pub id: String,
-    /// The text content to score against the query.
-    pub content: String,
-    /// Arbitrary metadata (preserved through reranking).
-    #[serde(default)]
-    pub metadata: HashMap<String, Value>,
-    /// Score from the initial retrieval stage.
-    pub original_score: f32,
-}
-
-/// A document after reranking, with its new score.
-#[derive(Debug, Clone)]
-pub struct RankedDocument {
-    /// Index in the original input slice.
-    pub index: usize,
-    /// Relevance score assigned by the reranker.
-    pub rerank_score: f32,
-    /// The original document.
-    pub document: Document,
-}
 
 /// Configuration for constructing a reranker via the factory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,25 +79,6 @@ impl Default for RerankerConfig {
             extra: HashMap::new(),
         }
     }
-}
-
-/// Unified reranker abstraction.
-///
-/// All reranker backends implement this trait. Given a query and a list of
-/// documents from an initial retrieval pass, the reranker scores each document
-/// and returns the top-k most relevant ones.
-#[async_trait]
-pub trait Reranker: Send + Sync {
-    /// Rerank `documents` by relevance to `query`, returning at most `top_k` results.
-    async fn rerank(
-        &self,
-        query: &str,
-        documents: &[Document],
-        top_k: usize,
-    ) -> Result<Vec<RankedDocument>>;
-
-    /// Human-readable name of this reranker backend.
-    fn name(&self) -> &str;
 }
 
 /// Factory for creating reranker instances from configuration.

@@ -98,7 +98,7 @@ impl JsMemory {
         let opts = parse_search_options(options);
         let inner = Arc::clone(&self.inner);
         let results = inner
-            .search(&query, opts.limit, opts.filters, opts.threshold)
+            .search(&query, opts.limit, opts.filters, opts.threshold, None)
             .await
             .map_err(to_napi_error)?;
         Ok(results.iter().map(search_result_to_js).collect())

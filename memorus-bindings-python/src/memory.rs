@@ -98,7 +98,7 @@ impl Memory {
         };
         let results = self
             .inner
-            .search(query, limit, filter, threshold)
+            .search(query, limit, filter, threshold, None)
             .map_err(|e| PyRuntimeError::new_err(format!("search failed: {e}")))?;
         Ok(conversions::search_results_to_pylist(py, &results)?.into_any().unbind())
     }

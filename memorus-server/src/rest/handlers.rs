@@ -82,7 +82,7 @@ pub async fn search_memories(
     });
 
     let results = memory
-        .search(query, Some(limit), filter, params.threshold)
+        .search(query, Some(limit), filter, params.threshold, None)
         .await
         .map_err(AppError::from)?;
 

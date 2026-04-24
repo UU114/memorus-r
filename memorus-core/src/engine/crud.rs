@@ -15,6 +15,7 @@ use crate::memory::{AddResult, AddResultItem, MemoryEvent, SearchResult, UpdateR
 use crate::models::BulletMetadata;
 use crate::traits::embedder::{Embedder, MemoryAction};
 use crate::traits::llm_provider::{LlmProvider, LlmResponse, Message};
+use crate::traits::reranker::{Document, Reranker};
 use crate::traits::vector_store::{Payload, VectorStore};
 
 #[cfg(feature = "history-sqlite")]
@@ -54,6 +55,7 @@ pub struct MemoryCrudEngine {
     vector_store: Box<dyn VectorStore>,
     embedder: Option<Box<dyn Embedder>>,
     llm: Option<Box<dyn LlmProvider>>,
+    reranker: Option<Box<dyn Reranker>>,
     #[cfg(feature = "history-sqlite")]
     history: Option<HistoryManager>,
     config: MemoryConfig,
@@ -65,6 +67,7 @@ impl MemoryCrudEngine {
         vector_store: Box<dyn VectorStore>,
         embedder: Option<Box<dyn Embedder>>,
         llm: Option<Box<dyn LlmProvider>>,
+        reranker: Option<Box<dyn Reranker>>,
         #[cfg(feature = "history-sqlite")] history: Option<HistoryManager>,
         config: MemoryConfig,
     ) -> Self {
@@ -72,6 +75,7 @@ impl MemoryCrudEngine {
             vector_store,
             embedder,
             llm,
+            reranker,
             #[cfg(feature = "history-sqlite")]
             history,
             config,
@@ -207,7 +211,15 @@ impl MemoryCrudEngine {
     // 2. search
     // -----------------------------------------------------------------------
 
-    /// Semantic search: embed the query, search the vector store, apply threshold.
+    /// Semantic search: embed the query, search the vector store, optionally
+    /// rerank, then apply threshold.
+    ///
+    /// When a [`Reranker`] is configured and `rerank != Some(false)`, the
+    /// engine over-fetches from the vector store (4× `limit`, capped at 100)
+    /// so the reranker has a wider candidate pool, then scores all candidates
+    /// and keeps the top `limit`. Threshold filtering runs against the
+    /// reranker score when rerank is active, otherwise against the vector
+    /// similarity score.
     ///
     /// Falls back to list + in-memory filtering when no Embedder is configured.
     pub async fn search(
@@ -216,16 +228,64 @@ impl MemoryCrudEngine {
         limit: Option<usize>,
         filters: Option<&FilterExpression>,
         threshold: Option<f64>,
+        rerank: Option<bool>,
     ) -> Result<Vec<SearchResult>> {
         self.ensure_collection().await?;
 
         let limit = limit.unwrap_or(10);
         let col = self.collection_name();
+        let rerank_active = self.reranker.is_some() && rerank != Some(false);
 
         if let Some(ref embedder) = self.embedder {
             // Semantic search path
             let query_vec = embedder.embed(query, Some(MemoryAction::Search)).await?;
-            let raw_results = self.vector_store.search(col, &query_vec, limit, filters).await?;
+
+            // Over-fetch candidates when reranking so the reranker has room
+            // to reshuffle; cap to keep single-shot latency bounded.
+            let fetch_n = if rerank_active {
+                (limit.saturating_mul(4)).clamp(limit, 100)
+            } else {
+                limit
+            };
+            let raw_results = self.vector_store.search(col, &query_vec, fetch_n, filters).await?;
+
+            if rerank_active {
+                // Transform retrieval hits → Document → reranker → SearchResult
+                let documents: Vec<Document> = raw_results
+                    .into_iter()
+                    .map(|vsr| Document {
+                        id: vsr.id,
+                        content: vsr
+                            .payload
+                            .get("content")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        metadata: vsr.payload,
+                        original_score: vsr.score.clamp(0.0, 1.0) as f32,
+                    })
+                    .collect();
+
+                let reranker = self.reranker.as_ref().expect("rerank_active guarded");
+                let ranked = reranker.rerank(query, &documents, limit).await?;
+
+                let mut results = Vec::with_capacity(ranked.len());
+                for rd in ranked {
+                    let score = rd.rerank_score.clamp(0.0, 1.0) as f64;
+                    if let Some(t) = threshold {
+                        if score < t {
+                            continue;
+                        }
+                    }
+                    results.push(SearchResult {
+                        id: rd.document.id,
+                        memory: rd.document.content,
+                        score,
+                        metadata: rd.document.metadata,
+                    });
+                }
+                return Ok(results);
+            }
 
             let mut results = Vec::with_capacity(raw_results.len());
             for vsr in raw_results {
@@ -939,6 +999,7 @@ mod tests {
             vector_store,
             embedder,
             llm,
+            None, // No reranker in basic tests
             #[cfg(feature = "history-sqlite")]
             None, // No history in basic tests to avoid tempdir complexity
             MemoryConfig::default(),
@@ -979,6 +1040,7 @@ mod tests {
             vector_store,
             embedder,
             llm,
+            None, // reranker
             Some(history),
             MemoryConfig::default(),
         );
@@ -1083,7 +1145,7 @@ mod tests {
             .await
             .unwrap();
 
-        let results = engine.search("Rust", Some(10), None, None).await.unwrap();
+        let results = engine.search("Rust", Some(10), None, None, None).await.unwrap();
         assert!(!results.is_empty());
         // MockVectorStore returns score=1.0 for all
         for r in &results {
@@ -1102,14 +1164,14 @@ mod tests {
 
         // threshold > 1.0 should filter out everything (mock returns score=1.0)
         let results = engine
-            .search("query", Some(10), None, Some(1.5))
+            .search("query", Some(10), None, Some(1.5), None)
             .await
             .unwrap();
         assert!(results.is_empty());
 
         // threshold <= 1.0 should pass
         let results = engine
-            .search("query", Some(10), None, Some(0.5))
+            .search("query", Some(10), None, Some(0.5), None)
             .await
             .unwrap();
         assert!(!results.is_empty());
@@ -1125,7 +1187,7 @@ mod tests {
             .unwrap();
 
         // Without embedder, search falls back to list
-        let results = engine.search("query", Some(10), None, None).await.unwrap();
+        let results = engine.search("query", Some(10), None, None, None).await.unwrap();
         assert!(!results.is_empty());
         // Fallback search returns score=0.0
         assert!((results[0].score - 0.0).abs() < f64::EPSILON);
@@ -1142,7 +1204,7 @@ mod tests {
                 .unwrap();
         }
 
-        let results = engine.search("content", Some(2), None, None).await.unwrap();
+        let results = engine.search("content", Some(2), None, None, None).await.unwrap();
         assert!(results.len() <= 2);
     }
 
@@ -1473,6 +1535,7 @@ mod tests {
             vector_store,
             embedder,
             llm,
+            None, // reranker
             #[cfg(feature = "history-sqlite")]
             None,
             MemoryConfig::default(),
@@ -1530,6 +1593,7 @@ mod tests {
             vector_store,
             embedder,
             llm,
+            None, // reranker
             #[cfg(feature = "history-sqlite")]
             None,
             MemoryConfig::default(),
@@ -1557,6 +1621,7 @@ mod tests {
             vector_store,
             embedder,
             llm,
+            None, // reranker
             #[cfg(feature = "history-sqlite")]
             None,
             MemoryConfig::default(),
@@ -1651,7 +1716,7 @@ mod tests {
             .await
             .unwrap();
 
-        let results = engine.search("test", Some(10), None, None).await.unwrap();
+        let results = engine.search("test", Some(10), None, None, None).await.unwrap();
         for r in &results {
             // Scores should be in [0.0, 1.0]
             assert!(
@@ -1673,7 +1738,7 @@ mod tests {
             .await
             .unwrap();
 
-        let results = engine.search("query", Some(10), None, None).await.unwrap();
+        let results = engine.search("query", Some(10), None, None, None).await.unwrap();
         assert!(!results.is_empty());
         assert!((results[0].score - 1.0).abs() < f64::EPSILON);
     }

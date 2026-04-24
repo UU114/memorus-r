@@ -275,7 +275,7 @@ pub unsafe extern "C" fn memorus_search(
 
         match handle_ref
             .memory
-            .search(query_str, limit_opt, None, threshold_opt)
+            .search(query_str, limit_opt, None, threshold_opt, None)
         {
             Ok(results) => {
                 let count = results.len() as u32;

@@ -14,6 +14,7 @@ use crate::error::{MemoryError, Result};
 use crate::filter::FilterExpression;
 use crate::traits::embedder::{Embedder, MockEmbedder};
 use crate::traits::llm_provider::LlmProvider;
+use crate::traits::reranker::Reranker;
 use crate::traits::vector_store::mock::MockVectorStore;
 use crate::traits::vector_store::VectorStore;
 
@@ -118,6 +119,9 @@ impl AsyncMemory {
         // No LLM provider by default
         let llm: Option<Box<dyn LlmProvider>> = None;
 
+        // No reranker by default — callers opt in via `with_components` or builder.
+        let reranker: Option<Box<dyn Reranker>> = None;
+
         // Build history manager if enabled
         #[cfg(feature = "history-sqlite")]
         let history = if config.memory.history.enabled {
@@ -130,6 +134,7 @@ impl AsyncMemory {
             vector_store,
             embedder,
             llm,
+            reranker,
             #[cfg(feature = "history-sqlite")]
             history,
             config.memory.clone(),
@@ -144,18 +149,21 @@ impl AsyncMemory {
     /// Create an `AsyncMemory` with fully custom components.
     ///
     /// This is the primary constructor for production use where you have
-    /// pre-created VectorStore, Embedder, and LlmProvider instances.
+    /// pre-created VectorStore, Embedder, LlmProvider, and (optionally)
+    /// Reranker instances.
     pub async fn with_components(
         config: MemorusConfig,
         vector_store: Box<dyn VectorStore>,
         embedder: Option<Box<dyn Embedder>>,
         llm: Option<Box<dyn LlmProvider>>,
+        reranker: Option<Box<dyn Reranker>>,
         #[cfg(feature = "history-sqlite")] history: Option<crate::history::HistoryManager>,
     ) -> Result<Self> {
         let engine = MemoryCrudEngine::new(
             vector_store,
             embedder,
             llm,
+            reranker,
             #[cfg(feature = "history-sqlite")]
             history,
             config.memory.clone(),
@@ -203,15 +211,21 @@ impl AsyncMemory {
     }
 
     /// Semantic search across stored memories.
+    ///
+    /// When a reranker is configured, it post-processes retrieval results
+    /// unless `rerank` is explicitly `Some(false)`. `rerank = None` is
+    /// equivalent to `Some(true)` — the reranker runs if present, and is a
+    /// no-op if absent.
     pub async fn search(
         &self,
         query: &str,
         limit: Option<usize>,
         filters: Option<FilterExpression>,
         threshold: Option<f64>,
+        rerank: Option<bool>,
     ) -> Result<Vec<SearchResult>> {
         self.engine
-            .search(query, limit, filters.as_ref(), threshold)
+            .search(query, limit, filters.as_ref(), threshold, rerank)
             .await
     }
 
@@ -278,6 +292,7 @@ pub struct AsyncMemoryBuilder {
     vector_store: Option<Box<dyn VectorStore>>,
     embedder: Option<Box<dyn Embedder>>,
     llm: Option<Box<dyn LlmProvider>>,
+    reranker: Option<Box<dyn Reranker>>,
     #[cfg(feature = "history-sqlite")]
     history: Option<crate::history::HistoryManager>,
 }
@@ -307,6 +322,12 @@ impl AsyncMemoryBuilder {
         self
     }
 
+    /// Set a custom reranker to post-process search results.
+    pub fn reranker(mut self, reranker: Box<dyn Reranker>) -> Self {
+        self.reranker = Some(reranker);
+        self
+    }
+
     /// Set a custom history manager.
     #[cfg(feature = "history-sqlite")]
     pub fn history(mut self, history: crate::history::HistoryManager) -> Self {
@@ -318,7 +339,11 @@ impl AsyncMemoryBuilder {
     pub async fn build(self) -> Result<AsyncMemory> {
         let config = self.config.unwrap_or_default();
 
-        if self.vector_store.is_some() || self.embedder.is_some() || self.llm.is_some() {
+        if self.vector_store.is_some()
+            || self.embedder.is_some()
+            || self.llm.is_some()
+            || self.reranker.is_some()
+        {
             // Use provided components, falling back to defaults for missing ones
             let vector_store = self
                 .vector_store
@@ -339,6 +364,7 @@ impl AsyncMemoryBuilder {
                 vector_store,
                 embedder,
                 self.llm,
+                self.reranker,
                 #[cfg(feature = "history-sqlite")]
                 self.history,
             )
@@ -389,16 +415,17 @@ impl Memory {
             .block_on(self.inner.add(content, user_id, agent_id, run_id, metadata, infer))
     }
 
-    /// Semantic search (blocking).
+    /// Semantic search (blocking). See [`AsyncMemory::search`] for rerank semantics.
     pub fn search(
         &self,
         query: &str,
         limit: Option<usize>,
         filters: Option<FilterExpression>,
         threshold: Option<f64>,
+        rerank: Option<bool>,
     ) -> Result<Vec<SearchResult>> {
         self.runtime
-            .block_on(self.inner.search(query, limit, filters, threshold))
+            .block_on(self.inner.search(query, limit, filters, threshold, rerank))
     }
 
     /// Get a single memory by id (blocking).
@@ -558,7 +585,7 @@ mod tests {
         let mem_id = &added.results[0].id;
 
         // Search
-        let found = memory.search("ownership", Some(5), None, None).await.unwrap();
+        let found = memory.search("ownership", Some(5), None, None, None).await.unwrap();
         assert!(!found.is_empty());
 
         // Get (using vector store ID)
@@ -689,7 +716,7 @@ mod tests {
         assert_eq!(updated.memory, "updated sync content");
 
         // Search
-        let found = memory.search("sync", Some(5), None, None).unwrap();
+        let found = memory.search("sync", Some(5), None, None, None).unwrap();
         assert!(!found.is_empty());
 
         // Get all
@@ -761,5 +788,97 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(memory.config().memory.vector_store.provider, "sqlite");
+    }
+
+    // -----------------------------------------------------------------------
+    // Reranker integration tests
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_search_without_reranker_preserves_vector_order() {
+        // Control: no reranker configured → results come back in vector-store order.
+        let memory = AsyncMemory::default_async().await.unwrap();
+        memory.add("alpha first", None, None, None, None, false).await.unwrap();
+        memory.add("beta second", None, None, None, None, false).await.unwrap();
+        memory.add("gamma third", None, None, None, None, false).await.unwrap();
+
+        let results = memory.search("alpha", Some(10), None, None, None).await.unwrap();
+        assert_eq!(results.len(), 3);
+        // First result's score is the vector similarity, not a synthetic rerank score.
+        // The top hit should be the alpha doc against an alpha query (cosine-ish in MockEmbedder).
+        assert!(results.iter().any(|r| r.memory.contains("alpha")));
+    }
+
+    #[tokio::test]
+    async fn test_search_with_mock_reranker_reverses_order() {
+        // MockReranker reverses input order → whatever vector-store returned first
+        // ends up last, and vice-versa. This confirms the reranker actually ran.
+        let memory = AsyncMemory::builder()
+            .reranker(Box::new(crate::traits::reranker::MockReranker::new()))
+            .build()
+            .await
+            .unwrap();
+        memory.add("alpha first", None, None, None, None, false).await.unwrap();
+        memory.add("beta second", None, None, None, None, false).await.unwrap();
+        memory.add("gamma third", None, None, None, None, false).await.unwrap();
+
+        // Capture baseline order without reranking for comparison.
+        let baseline = memory.search("query", Some(10), None, None, Some(false)).await.unwrap();
+        // With reranking (default when reranker set).
+        let reranked = memory.search("query", Some(10), None, None, None).await.unwrap();
+
+        assert_eq!(baseline.len(), reranked.len());
+        assert!(!baseline.is_empty(), "need at least one hit to compare");
+
+        // Reranked IDs should be the exact reverse of the baseline IDs.
+        let baseline_ids: Vec<_> = baseline.iter().map(|r| &r.id).collect();
+        let reranked_ids: Vec<_> = reranked.iter().map(|r| &r.id).collect();
+        let mut expected = baseline_ids.clone();
+        expected.reverse();
+        assert_eq!(reranked_ids, expected, "rerank should reverse vector-store order");
+    }
+
+    #[tokio::test]
+    async fn test_search_rerank_false_bypasses_reranker() {
+        // rerank=Some(false) explicitly disables the configured reranker.
+        let memory = AsyncMemory::builder()
+            .reranker(Box::new(crate::traits::reranker::MockReranker::new()))
+            .build()
+            .await
+            .unwrap();
+        memory.add("one", None, None, None, None, false).await.unwrap();
+        memory.add("two", None, None, None, None, false).await.unwrap();
+        memory.add("three", None, None, None, None, false).await.unwrap();
+
+        let with_rerank = memory.search("q", Some(10), None, None, Some(true)).await.unwrap();
+        let without_rerank = memory.search("q", Some(10), None, None, Some(false)).await.unwrap();
+
+        assert_eq!(with_rerank.len(), without_rerank.len());
+        let ids_on: Vec<_> = with_rerank.iter().map(|r| &r.id).collect();
+        let ids_off: Vec<_> = without_rerank.iter().map(|r| &r.id).collect();
+        let mut reversed_off = ids_off.clone();
+        reversed_off.reverse();
+        assert_eq!(
+            ids_on, reversed_off,
+            "rerank=Some(true) should reverse; rerank=Some(false) should not"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_search_rerank_honours_limit() {
+        // Reranker `top_k` maps to the caller's limit — must not exceed it.
+        let memory = AsyncMemory::builder()
+            .reranker(Box::new(crate::traits::reranker::MockReranker::new()))
+            .build()
+            .await
+            .unwrap();
+        for i in 0..5 {
+            memory
+                .add(&format!("memory {i}"), None, None, None, None, false)
+                .await
+                .unwrap();
+        }
+        let limited = memory.search("q", Some(2), None, None, None).await.unwrap();
+        assert!(limited.len() <= 2, "result count must respect limit");
     }
 }

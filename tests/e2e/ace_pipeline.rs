@@ -76,7 +76,7 @@ async fn test_async_memory_add_and_search() {
 
     // Search should find it
     let found = memory
-        .search("memory safety", Some(5), None, None)
+        .search("memory safety", Some(5), None, None, None)
         .await
         .unwrap();
     assert!(!found.is_empty(), "search should return results");
@@ -415,7 +415,7 @@ async fn test_concurrent_add_and_search() {
     for i in 0..3 {
         let mem = memory.clone();
         search_handles.push(tokio::spawn(async move {
-            let results = mem.search("cargo build", Some(10), None, None).await.unwrap();
+            let results = mem.search("cargo build", Some(10), None, None, None).await.unwrap();
             assert!(
                 !results.is_empty(),
                 "concurrent search {i} should return results"
@@ -452,11 +452,11 @@ async fn test_performance_async_memory_search() {
     }
 
     // Warm up
-    let _ = memory.search("cargo build", Some(10), None, None).await.unwrap();
+    let _ = memory.search("cargo build", Some(10), None, None, None).await.unwrap();
 
     let start = std::time::Instant::now();
     let results = memory
-        .search("cargo build", Some(10), None, None)
+        .search("cargo build", Some(10), None, None, None)
         .await
         .unwrap();
     let elapsed = start.elapsed();
@@ -622,6 +622,6 @@ async fn test_builder_pattern() {
         .unwrap();
     assert_eq!(added.results.len(), 1);
 
-    let found = memory.search("builder", Some(5), None, None).await.unwrap();
+    let found = memory.search("builder", Some(5), None, None, None).await.unwrap();
     assert!(!found.is_empty());
 }

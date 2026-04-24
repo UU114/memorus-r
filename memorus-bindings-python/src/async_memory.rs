@@ -147,7 +147,7 @@ impl AsyncMemory {
         let inner = self.inner.clone();
         future_into_py(py, &self.rt, async move {
             let results = inner
-                .search(&query, limit, filter, threshold)
+                .search(&query, limit, filter, threshold, None)
                 .await
                 .map_err(|e| PyRuntimeError::new_err(format!("search failed: {e}")))?;
             Python::with_gil(|py| {
