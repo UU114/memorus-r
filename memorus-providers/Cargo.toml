@@ -25,7 +25,7 @@ pin-project-lite = { version = "0.2", optional = true }
 fastembed = { version = "5", optional = true }
 ort = { version = "2.0.0-rc", optional = true }
 tokenizers = { version = "0.21", optional = true }
-sha2 = { version = "0.10", optional = true }
+sha2 = { version = "0.10" }
 dirs = { version = "6", optional = true }
 ndarray = { version = "0.16", optional = true }
 qdrant-client = { version = "1", optional = true }
@@ -67,7 +67,7 @@ pgvector = ["sqlx/postgres"]
 azure-mysql = ["sqlx/mysql"]
 fastembed = ["dep:fastembed"]
 onnx = ["dep:ort"]
-onnx-embedding = ["dep:ort", "dep:tokenizers", "dep:sha2", "dep:dirs", "dep:ndarray", "reqwest"]
+onnx-embedding = ["dep:ort", "dep:tokenizers", "dep:dirs", "dep:ndarray", "reqwest"]
 gemini-embedding = ["reqwest"]
 vertex-ai-embedding = ["reqwest"]
 bedrock-embedding = ["reqwest", "dep:aws-sigv4", "dep:aws-credential-types"]

@@ -8,3 +8,4 @@ pub mod graph;
 pub mod llm;
 pub mod reranker;
 pub mod vector;
+pub mod verifier;

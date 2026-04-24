@@ -3,6 +3,7 @@ pub mod graph_store;
 pub mod llm_provider;
 pub mod reranker;
 pub mod vector_store;
+pub mod verifier;
 
 pub use embedder::*;
 pub use graph_store::*;
@@ -12,3 +13,4 @@ pub use llm_provider::{
 };
 pub use reranker::{Document, MockReranker, RankedDocument, Reranker};
 pub use vector_store::*;
+pub use verifier::{MockVerifier, VerificationOutcome, Verifier};
