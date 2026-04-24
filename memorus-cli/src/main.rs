@@ -146,6 +146,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: commands::review::ReviewCommand,
     },
+
+    /// Manage the deferred-distillation inbox (STORY-R095)
+    Inbox {
+        #[command(subcommand)]
+        command: commands::inbox::InboxCommand,
+    },
 }
 
 /// Team subcommands for team memory management.

@@ -38,12 +38,23 @@ pub type SessionsEmptyFn = Arc<
 /// Callback producing the corpus view for consolidation.
 pub type LoadBulletsFn = Box<dyn Fn() -> Vec<BulletMetadata> + Send + Sync>;
 
+/// Optional stage executed **before** the consolidate pipeline (STORY-R095).
+/// Boxed so callers can inject the `BatchAnalyzer` drain without forcing the
+/// orchestrator to know the reflector crate.
+pub type BatchStageFn = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// IdleOrchestrator coordinates consolidate runs inside the daemon.
 pub struct IdleOrchestrator<A: MemoryAdapter + Send + Sync + 'static> {
     config: ConsolidateConfig,
     curator_config: CuratorConfig,
     adapter: Arc<A>,
     load_bullets: LoadBulletsFn,
+    /// Optional pre-consolidate stage (STORY-R095 BatchAnalyzer).
+    batch_stage: Option<BatchStageFn>,
     /// Last-activity tick updated by `touch()`.
     last_activity: Arc<RwLock<Instant>>,
     /// Last successful run timestamp.
@@ -65,11 +76,17 @@ impl<A: MemoryAdapter + Send + Sync + 'static> IdleOrchestrator<A> {
             curator_config,
             adapter,
             load_bullets,
+            batch_stage: None,
             last_activity: Arc::new(RwLock::new(Instant::now())),
             last_run: Arc::new(RwLock::new(None)),
             run_lock: Arc::new(Mutex::new(())),
             stop: Arc::new(Notify::new()),
         }
+    }
+
+    /// Register a pre-consolidate stage (STORY-R095).
+    pub fn set_batch_stage(&mut self, stage: BatchStageFn) {
+        self.batch_stage = Some(stage);
     }
 
     /// Mark the daemon as active now (called by any RPC handler).
@@ -131,6 +148,13 @@ impl<A: MemoryAdapter + Send + Sync + 'static> IdleOrchestrator<A> {
         };
 
         let start = Utc::now();
+
+        // STORY-R095 — run BatchAnalyzer stage BEFORE loading bullets so any
+        // newly-produced bullets are visible to consolidate_corpus.
+        if let Some(stage) = &self.batch_stage {
+            stage().await;
+        }
+
         let bullets = (self.load_bullets)();
         let curator = Curator::new(self.curator_config.clone());
         let scan: ConsolidateResult =

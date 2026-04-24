@@ -308,6 +308,9 @@ pub struct ReflectorConfig {
     pub max_bullets: usize,
     #[serde(default = "default_max_content_length")]
     pub max_content_length: usize,
+    /// Delayed batch-distillation settings (STORY-R095).
+    #[serde(default)]
+    pub batch: ReflectorBatchConfig,
 }
 
 impl Default for ReflectorConfig {
@@ -316,6 +319,84 @@ impl Default for ReflectorConfig {
             mode: default_reflector_mode(),
             max_bullets: default_max_bullets(),
             max_content_length: default_max_content_length(),
+            batch: ReflectorBatchConfig::default(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reflector batch config (STORY-R095)
+// ---------------------------------------------------------------------------
+
+fn default_batch_inbox_path() -> String {
+    ".ace/inbox.jsonl".to_string()
+}
+fn default_batch_min_turns() -> usize {
+    10
+}
+fn default_batch_max_age_seconds() -> u64 {
+    4 * 3600
+}
+fn default_min_batch_size() -> usize {
+    10
+}
+fn default_max_batch_size() -> usize {
+    50
+}
+fn default_prompt_token_budget() -> usize {
+    8000
+}
+fn default_consumed_retention_seconds() -> u64 {
+    7 * 24 * 3600
+}
+fn default_max_batch_retries() -> u32 {
+    3
+}
+fn default_provisional_score_factor() -> f64 {
+    0.5
+}
+
+/// Configuration for delayed batch distillation.
+///
+/// Mirrors the Python `ReflectorBatchConfig`. Defaults keep the batching
+/// feature disabled so that existing callers remain byte-identical.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReflectorBatchConfig {
+    #[serde(default)]
+    pub batch_enabled: bool,
+    #[serde(default = "default_batch_inbox_path")]
+    pub inbox_path: String,
+    #[serde(default = "default_batch_min_turns")]
+    pub batch_min_turns: usize,
+    #[serde(default = "default_batch_max_age_seconds")]
+    pub batch_max_age_seconds: u64,
+    #[serde(default = "default_min_batch_size")]
+    pub min_batch_size: usize,
+    #[serde(default = "default_max_batch_size")]
+    pub max_batch_size: usize,
+    #[serde(default = "default_prompt_token_budget")]
+    pub prompt_token_budget: usize,
+    #[serde(default = "default_consumed_retention_seconds")]
+    pub consumed_retention_seconds: u64,
+    #[serde(default = "default_max_batch_retries")]
+    pub max_batch_retries: u32,
+    #[serde(default = "default_provisional_score_factor")]
+    pub provisional_score_factor: f64,
+}
+
+impl Default for ReflectorBatchConfig {
+    fn default() -> Self {
+        Self {
+            batch_enabled: false,
+            inbox_path: default_batch_inbox_path(),
+            batch_min_turns: default_batch_min_turns(),
+            batch_max_age_seconds: default_batch_max_age_seconds(),
+            min_batch_size: default_min_batch_size(),
+            max_batch_size: default_max_batch_size(),
+            prompt_token_budget: default_prompt_token_budget(),
+            consumed_retention_seconds: default_consumed_retention_seconds(),
+            max_batch_retries: default_max_batch_retries(),
+            provisional_score_factor: default_provisional_score_factor(),
         }
     }
 }

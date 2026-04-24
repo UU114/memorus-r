@@ -365,6 +365,109 @@ impl Generator {
 
         (breakdown, final_score)
     }
+
+    /// Extend a completed search result with provisional hits from the
+    /// inbox (STORY-R095).
+    ///
+    /// Each pending inbox entry whose `content + assistant_message` keyword-matches
+    /// the query is scored by the L1 ExactMatcher, scaled by `provisional_factor`
+    /// (typically 0.5), and inserted as a synthetic [`ScoredBullet`]. The
+    /// synthetic bullet's metadata carries `provisional=true` and its bullet
+    /// ID is a freshly-generated [`uuid::Uuid`] — callers differentiate
+    /// provisional from stored bullets by inspecting the ``metadata``
+    /// ``"provisional"`` flag inside ``BulletMetadata::metadata``.
+    ///
+    /// Consumed inbox entries are automatically skipped.
+    pub fn search_with_pending(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        bullets: &[BulletMetadata],
+        search_config: &SearchConfig,
+        inbox: &crate::reflector::inbox::Inbox,
+        provisional_factor: f64,
+    ) -> Vec<ScoredBullet> {
+        let mut base = self.search(query, query_embedding, bullets, search_config);
+
+        let pending = match inbox.list_pending() {
+            Ok(v) => v,
+            Err(e) => {
+                debug!("search_with_pending: inbox read failed: {}", e);
+                return base;
+            }
+        };
+        if pending.is_empty() {
+            return base;
+        }
+
+        let query_tokens = self.tokenize(query);
+        let factor = provisional_factor.clamp(0.0, 1.0);
+
+        for entry in pending {
+            let content_full = format!(
+                "{}\n{}",
+                entry.content,
+                entry.assistant_message.as_deref().unwrap_or(""),
+            );
+            // Count the number of query tokens that appear literally in the
+            // inbox text (matches the L1 ExactMatcher heuristic).
+            let content_lc = content_full.to_ascii_lowercase();
+            let hits = query_tokens
+                .iter()
+                .filter(|t| !t.is_empty() && content_lc.contains(t.as_str()))
+                .count();
+            if hits == 0 {
+                continue;
+            }
+            let raw_score = hits as f64 * self.config.l1_bonus;
+            let normalized = raw_score / 35.0; // align with Python provisional path
+            let final_score = normalized * factor;
+            if final_score < search_config.min_score {
+                continue;
+            }
+            let mut meta = BulletMetadata {
+                content: entry.content.clone(),
+                ..Default::default()
+            };
+            meta.metadata.insert(
+                "provisional".to_string(),
+                serde_json::Value::Bool(true),
+            );
+            meta.metadata.insert(
+                "inbox_id".to_string(),
+                serde_json::Value::String(entry.id.clone()),
+            );
+            meta.metadata.insert(
+                "conversation_id".to_string(),
+                serde_json::Value::String(entry.conversation_id.clone()),
+            );
+            meta.metadata.insert(
+                "turn_offset".to_string(),
+                serde_json::Value::Number(entry.turn_offset.into()),
+            );
+            base.push(ScoredBullet {
+                verification_hints: Vec::new(),
+                freshness: freshness::FreshnessInfo {
+                    age_days: 0,
+                    last_verified_at: None,
+                    staleness_warning: None,
+                },
+                bullet: meta,
+                final_score,
+                scores: scorer::ScoreBreakdown::default(),
+                mode: SearchMode::Degraded,
+                token_count: 0,
+            });
+        }
+        base.sort_by(|a, b| {
+            b.final_score
+                .partial_cmp(&a.final_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let limit = search_config.limit.min(self.config.max_results);
+        base.truncate(limit);
+        base
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -938,4 +1041,94 @@ mod tests {
             results[1].scores.scope_boost
         );
     }
+
+    // -----------------------------------------------------------------
+    // STORY-R095 — provisional search tests
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn provisional_search_adds_inbox_hits() {
+        use crate::reflector::inbox::{Inbox, InboxEntry};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let inbox = Inbox::new(dir.path().join("inbox.jsonl"), 7 * 24 * 3600).unwrap();
+        let entry = InboxEntry::new(
+            "conv",
+            0,
+            "user",
+            "how do I use git rebase interactively?",
+            "use git rebase -i HEAD~N",
+            false,
+            None,
+        );
+        inbox.append(&entry).unwrap();
+
+        let g = Generator::new(GeneratorConfig::default());
+        let base_bullet = make_bullet("unrelated content here");
+        let search_cfg = SearchConfig::default();
+        let results = g.search_with_pending(
+            "git rebase",
+            None,
+            &[base_bullet],
+            &search_cfg,
+            &inbox,
+            0.5,
+        );
+        let provisional: Vec<_> = results
+            .iter()
+            .filter(|sb| {
+                sb.bullet
+                    .metadata
+                    .get("provisional")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(provisional.len(), 1);
+        assert!(provisional[0].final_score > 0.0);
+    }
+
+    #[test]
+    fn provisional_factor_applies() {
+        use crate::reflector::inbox::{Inbox, InboxEntry};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let inbox = Inbox::new(dir.path().join("inbox.jsonl"), 7 * 24 * 3600).unwrap();
+        let entry = InboxEntry::new(
+            "c",
+            0,
+            "user",
+            "git rebase is hard",
+            "not really",
+            false,
+            None,
+        );
+        inbox.append(&entry).unwrap();
+
+        let g = Generator::new(GeneratorConfig::default());
+        let search_cfg = SearchConfig::default();
+
+        let full = g.search_with_pending(
+            "git rebase",
+            None,
+            &[],
+            &search_cfg,
+            &inbox,
+            1.0,
+        );
+        let half = g.search_with_pending(
+            "git rebase",
+            None,
+            &[],
+            &search_cfg,
+            &inbox,
+            0.5,
+        );
+        let f = full[0].final_score;
+        let h = half[0].final_score;
+        assert!((h * 2.0 - f).abs() < 1e-6, "expected halved score, full={f} half={h}");
+    }
 }
+

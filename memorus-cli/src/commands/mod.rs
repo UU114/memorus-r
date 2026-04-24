@@ -6,6 +6,7 @@ pub mod consolidate;
 pub mod export;
 pub mod forget;
 pub mod import_cmd;
+pub mod inbox;
 pub mod learn;
 pub mod list;
 pub mod purpose;
@@ -64,5 +65,6 @@ pub async fn dispatch(cmd: &Commands, _config: &MemorusConfig) -> anyhow::Result
         Commands::Purpose { command } => purpose::run(command).await,
         Commands::Consolidate { now } => consolidate::run(*now).await,
         Commands::Review { command } => review::run(command).await,
+        Commands::Inbox { command } => inbox::run(command).await,
     }
 }

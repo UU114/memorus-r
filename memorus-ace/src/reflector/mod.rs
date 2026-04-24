@@ -1,8 +1,11 @@
 //! Reflector engine — multi-stage pipeline for knowledge extraction.
 
+pub mod batch_analyzer;
 pub mod hybrid;
+pub mod inbox;
 pub mod llm;
 pub mod prompt;
+pub mod router;
 pub mod rules;
 pub mod stage1_detect;
 pub mod stage2_score;
