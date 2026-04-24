@@ -58,7 +58,9 @@ pub fn bullet_to_pydict<'py>(py: Python<'py>, bullet: &BulletMetadata) -> PyResu
         .unwrap_or_default()
         .as_str()
         .unwrap_or("general"))?;
-    dict.set_item("last_verified_at", match &bullet.last_verified_at {
+    // BulletMetadata was renamed in STORY-R099; keep the legacy wire key
+    // for Python consumers still reading "last_verified_at".
+    dict.set_item("last_verified_at", match &bullet.verified_at {
         Some(dt) => dt.to_rfc3339().into_pyobject(py)?.into_any().unbind(),
         None => py.None(),
     })?;

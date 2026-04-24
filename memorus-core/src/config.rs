@@ -286,6 +286,9 @@ pub struct AceConfig {
     /// TopicPage aggregation layer (STORY-R097).
     #[serde(default)]
     pub topics: TopicsConfig,
+    /// Memory Trust / Verification Layer (STORY-R099).
+    #[serde(default)]
+    pub verification: VerificationConfig,
 }
 
 impl Default for AceConfig {
@@ -298,6 +301,7 @@ impl Default for AceConfig {
             retrieval: RetrievalConfig::default(),
             consolidate: ConsolidateConfig::default(),
             topics: TopicsConfig::default(),
+            verification: VerificationConfig::default(),
         }
     }
 }
@@ -708,6 +712,87 @@ impl Default for TopicsConfig {
 }
 
 // ---------------------------------------------------------------------------
+// VerificationConfig (STORY-R099)
+// ---------------------------------------------------------------------------
+
+fn default_verification_enabled() -> bool {
+    true
+}
+fn default_verification_ttl_seconds() -> u64 {
+    60
+}
+fn default_verified_trust_score() -> f32 {
+    1.0
+}
+fn default_stale_trust_score() -> f32 {
+    0.3
+}
+fn default_unverifiable_trust_score() -> f32 {
+    0.7
+}
+
+/// How a Bullet flagged ``stale`` should be treated by the retrieval pipeline.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VerificationPolicy {
+    /// Keep the Bullet but attach a staleness warning (default).
+    #[default]
+    Flag,
+    /// Lower the Bullet's effective rank.
+    Demote,
+    /// Drop the Bullet from the result set entirely.
+    Drop,
+}
+
+/// Memory Trust / Verification Layer configuration.
+///
+/// Governs the FileSystemVerifier (STORY-R101) and the retrieval-time
+/// verification policy (STORY-R102/R103). This Story ships only the data
+/// shape — engines plug in later.
+///
+/// Mirrors `memorus.core.config.VerificationConfig` on the Python side.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VerificationConfig {
+    /// Master switch; when `false` the verifier never runs.
+    #[serde(default = "default_verification_enabled")]
+    pub enabled: bool,
+    /// Cache lifetime for a single bullet's verification result before
+    /// re-checking against the filesystem.
+    #[serde(default = "default_verification_ttl_seconds")]
+    pub ttl_seconds: u64,
+    /// Root directory that `Anchor.file_path` is relative to. `None` lets
+    /// the engine resolve from the workspace.
+    #[serde(default)]
+    pub project_root: Option<String>,
+    /// Trust multiplier for ``VerifiedStatus::Verified``.
+    #[serde(default = "default_verified_trust_score")]
+    pub verified_trust_score: f32,
+    /// Trust multiplier for ``VerifiedStatus::Stale``.
+    #[serde(default = "default_stale_trust_score")]
+    pub stale_trust_score: f32,
+    /// Trust multiplier for ``VerifiedStatus::Unverifiable``.
+    #[serde(default = "default_unverifiable_trust_score")]
+    pub unverifiable_trust_score: f32,
+    /// How to handle a ``stale`` Bullet during retrieval.
+    #[serde(default)]
+    pub policy: VerificationPolicy,
+}
+
+impl Default for VerificationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_verification_enabled(),
+            ttl_seconds: default_verification_ttl_seconds(),
+            project_root: None,
+            verified_trust_score: default_verified_trust_score(),
+            stale_trust_score: default_stale_trust_score(),
+            unverifiable_trust_score: default_unverifiable_trust_score(),
+            policy: VerificationPolicy::Flag,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Privacy / Integration / Daemon
 // ---------------------------------------------------------------------------
 
@@ -1016,5 +1101,81 @@ decay_weight = 0.25
         assert_eq!(from_json.memory.vector_store.provider, "sqlite");
         assert_eq!(from_json.daemon.timeout_secs, 30);
         assert!(from_json.daemon.enabled);
+    }
+
+    // -- VerificationConfig (STORY-R099) ------------------------------------
+
+    #[test]
+    fn test_verification_config_defaults() {
+        let v = VerificationConfig::default();
+        assert!(v.enabled);
+        assert_eq!(v.ttl_seconds, 60);
+        assert!(v.project_root.is_none());
+        assert!((v.verified_trust_score - 1.0).abs() < f32::EPSILON);
+        assert!((v.stale_trust_score - 0.3).abs() < f32::EPSILON);
+        assert!((v.unverifiable_trust_score - 0.7).abs() < f32::EPSILON);
+        assert_eq!(v.policy, VerificationPolicy::Flag);
+    }
+
+    #[test]
+    fn test_ace_config_attaches_default_verification() {
+        let ace = AceConfig::default();
+        assert!(ace.verification.enabled);
+        assert_eq!(ace.verification.ttl_seconds, 60);
+    }
+
+    #[test]
+    fn test_verification_policy_serde_form() {
+        // Wire form must stay aligned with Python's Literal["flag","demote","drop"].
+        assert_eq!(
+            serde_json::to_string(&VerificationPolicy::Flag).unwrap(),
+            r#""flag""#
+        );
+        assert_eq!(
+            serde_json::to_string(&VerificationPolicy::Demote).unwrap(),
+            r#""demote""#
+        );
+        assert_eq!(
+            serde_json::to_string(&VerificationPolicy::Drop).unwrap(),
+            r#""drop""#
+        );
+    }
+
+    #[test]
+    fn test_legacy_toml_without_verification_key_loads_with_defaults() {
+        // Pre-R099 TOML had no [ace.verification] table. The serde default
+        // on AceConfig.verification keeps it loadable.
+        let toml_content = r#"
+[ace.retrieval]
+semantic_weight = 0.25
+recency_weight = 0.25
+frequency_weight = 0.25
+decay_weight = 0.25
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.toml");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(toml_content.as_bytes()).unwrap();
+
+        let cfg = MemorusConfig::from_file(&path).expect("legacy load");
+        assert!(cfg.ace.verification.enabled);
+        assert_eq!(cfg.ace.verification.ttl_seconds, 60);
+        assert_eq!(cfg.ace.verification.policy, VerificationPolicy::Flag);
+    }
+
+    #[test]
+    fn test_verification_config_round_trip() {
+        let original = VerificationConfig {
+            enabled: false,
+            ttl_seconds: 120,
+            project_root: Some("src".into()),
+            verified_trust_score: 0.95,
+            stale_trust_score: 0.2,
+            unverifiable_trust_score: 0.5,
+            policy: VerificationPolicy::Drop,
+        };
+        let json = serde_json::to_string(&original).unwrap();
+        let restored: VerificationConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(original, restored);
     }
 }

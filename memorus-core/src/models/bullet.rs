@@ -49,6 +49,79 @@ pub enum Scope {
     Team(String),
 }
 
+// --- Verification layer (STORY-R099 / EPIC-R018) ---
+
+/// Verification state of a Bullet relative to its anchored source code.
+///
+/// JSON wire form is a lowercase snake_case string. Must stay aligned with
+/// `memorus.core.types.VerifiedStatus` on the Python side.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifiedStatus {
+    /// Anchor still matches current file contents.
+    Verified,
+    /// Anchor text no longer matches — memory is drift-stale.
+    Stale,
+    /// The anchor target could not be inspected (file missing, unreadable).
+    Unverifiable,
+    /// This Bullet carries no anchors; verification does not apply.
+    NotApplicable,
+}
+
+/// Normalize a file_path to forward-slash form.
+///
+/// Backslashes from Windows users get rewritten so the on-disk / JSON
+/// representation of an [`Anchor`] is stable across platforms.
+fn normalize_anchor_path(raw: &str) -> String {
+    raw.replace('\\', "/")
+}
+
+/// A region anchor pinning a Bullet to a specific code location.
+///
+/// The tuple (`file_path`, `anchor_text`, `anchor_hash`) identifies the slice
+/// of source material a Bullet was distilled from. The Verifier uses this to
+/// detect drift between stored memory and current code state.
+///
+/// The JSON shape matches `memorus.core.types.Anchor` on the Python side.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Anchor {
+    /// Path relative to `VerificationConfig.project_root`. Always stored
+    /// with forward slashes — construct via [`Anchor::new`] to enforce this.
+    pub file_path: String,
+    /// Original textual region the Bullet was distilled from (≤ 200 chars).
+    pub anchor_text: String,
+    /// SHA256 hex digest of `anchor_text`.
+    pub anchor_hash: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl Anchor {
+    /// Build an [`Anchor`], normalizing `file_path` to forward-slash form.
+    pub fn new(
+        file_path: impl AsRef<str>,
+        anchor_text: impl Into<String>,
+        anchor_hash: impl Into<String>,
+        created_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            file_path: normalize_anchor_path(file_path.as_ref()),
+            anchor_text: anchor_text.into(),
+            anchor_hash: anchor_hash.into(),
+            created_at,
+        }
+    }
+
+    /// Compute the canonical SHA256 hex digest of an `anchor_text` value.
+    ///
+    /// Matches `Anchor.compute_hash` on the Python side byte-for-byte.
+    pub fn compute_hash(anchor_text: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(anchor_text.as_bytes());
+        format!("{:x}", hasher.finalize())
+    }
+}
+
 /// Memory category: WHO does this memory serve?
 ///
 /// Orthogonal to [`KnowledgeType`] (WHAT was learned).
@@ -162,8 +235,11 @@ pub struct BulletMetadata {
     pub recall_count: u32,
     pub last_recall: Option<DateTime<Utc>>,
     /// When this memory was last verified against current state.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_verified_at: Option<DateTime<Utc>>,
+    ///
+    /// Renamed from `last_verified_at` in STORY-R099; the serde alias keeps
+    /// any local DB rows written before the rename loadable.
+    #[serde(default, alias = "last_verified_at", skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<DateTime<Utc>>,
     pub decay_weight: f64,
     pub related_tools: Vec<String>,
     pub related_files: Vec<String>,
@@ -190,6 +266,19 @@ pub struct BulletMetadata {
     /// (pre-STORY-R092) and manually-inserted bullets.
     #[serde(default)]
     pub sources: Vec<SourceRef>,
+    /// Region anchors pinning this Bullet to specific code locations
+    /// (STORY-R099). Empty for non-code-grounded bullets and for legacy
+    /// JSONL written before R099.
+    #[serde(default)]
+    pub anchors: Vec<Anchor>,
+    /// Last-known verification state against the filesystem. `None` means
+    /// the Bullet has never been inspected by the Verifier yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_status: Option<VerifiedStatus>,
+    /// Trust multiplier derived from `verified_status`. `None` until the
+    /// Verifier runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_score: Option<f32>,
 }
 
 impl Default for BulletMetadata {
@@ -204,7 +293,7 @@ impl Default for BulletMetadata {
             instructivity_score: 0,
             recall_count: 0,
             last_recall: None,
-            last_verified_at: None,
+            verified_at: None,
             decay_weight: 1.0,
             related_tools: Vec::new(),
             related_files: Vec::new(),
@@ -224,6 +313,9 @@ impl Default for BulletMetadata {
             updated_at: now,
             embedding: None,
             sources: Vec::new(),
+            anchors: Vec::new(),
+            verified_status: None,
+            trust_score: None,
         }
     }
 }
@@ -265,7 +357,7 @@ mod tests {
         assert_eq!(bullet.instructivity_score, 0);
         assert_eq!(bullet.recall_count, 0);
         assert!(bullet.last_recall.is_none());
-        assert!(bullet.last_verified_at.is_none());
+        assert!(bullet.verified_at.is_none());
         assert!((bullet.decay_weight - 1.0).abs() < f64::EPSILON);
         assert!(bullet.related_tools.is_empty());
         assert!(bullet.related_files.is_empty());
@@ -297,7 +389,7 @@ mod tests {
         assert_eq!(bullet.knowledge_type, deserialized.knowledge_type);
         assert_eq!(bullet.scope, deserialized.scope);
         assert_eq!(bullet.memory_category, deserialized.memory_category);
-        assert_eq!(bullet.last_verified_at, deserialized.last_verified_at);
+        assert_eq!(bullet.verified_at, deserialized.verified_at);
         assert_eq!(bullet.schema_version, 2);
     }
 
@@ -410,7 +502,7 @@ mod tests {
 
     #[test]
     fn test_schema_v1_backward_compat() {
-        // v1 JSON missing memory_category and last_verified_at should deserialize
+        // v1 JSON missing memory_category and verified_at should deserialize
         // with defaults (General, None) thanks to #[serde(default)].
         let json_str = r#"{
             "id": "550e8400-e29b-41d4-a716-446655440000",
@@ -443,7 +535,7 @@ mod tests {
             serde_json::from_str(json_str).expect("v1 backward compat");
         // New fields get serde defaults
         assert_eq!(bullet.memory_category, MemoryCategory::General);
-        assert!(bullet.last_verified_at.is_none());
+        assert!(bullet.verified_at.is_none());
         // schema_version stays as stored (1), not auto-bumped
         assert_eq!(bullet.schema_version, 1);
     }
@@ -666,6 +758,200 @@ mod tests {
         let json = serde_json::to_string(&parsed).unwrap();
         let again: SourceRef = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, again);
+    }
+
+    // -- Verification layer (STORY-R099) ------------------------------------
+
+    fn sample_anchor() -> Anchor {
+        let text = "fn handle_request(req: Request) -> Response";
+        Anchor::new(
+            "src/handlers/router.rs",
+            text.to_string(),
+            Anchor::compute_hash(text),
+            chrono::DateTime::parse_from_rfc3339("2026-04-24T12:34:56Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        )
+    }
+
+    #[test]
+    fn test_anchor_normalizes_backslashes_to_forward_slash() {
+        let a = Anchor::new(
+            "src\\handlers\\router.rs",
+            "fn x() {}",
+            Anchor::compute_hash("fn x() {}"),
+            Utc::now(),
+        );
+        assert_eq!(a.file_path, "src/handlers/router.rs");
+    }
+
+    #[test]
+    fn test_anchor_compute_hash_matches_python_sha256() {
+        // Must match hashlib.sha256(b"fn handle_request(req: Request) -> Response").hexdigest()
+        let h = Anchor::compute_hash("fn handle_request(req: Request) -> Response");
+        assert_eq!(
+            h,
+            "0a7f38776d53adf8074039b5ef6130c987e41e6c42146948a2a2e886604bd3fa"
+        );
+        assert_eq!(h.len(), 64);
+    }
+
+    #[test]
+    fn test_anchor_serde_roundtrip() {
+        let a = sample_anchor();
+        let json = serde_json::to_string(&a).expect("serialize");
+        let restored: Anchor = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(a, restored);
+    }
+
+    #[test]
+    fn test_anchor_loads_committed_cross_language_fixture() {
+        // Same JSON the Python side loads in TestAnchorCrossLanguageFixture.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/anchor_sample.json");
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!("missing fixture {}: {e}", path.display())
+        });
+        let a: Anchor = serde_json::from_str(&raw).expect("python fixture parse");
+        assert_eq!(a.file_path, "src/handlers/router.rs");
+        assert_eq!(a.anchor_text, "fn handle_request(req: Request) -> Response");
+        assert_eq!(a.anchor_hash, Anchor::compute_hash(&a.anchor_text));
+    }
+
+    #[test]
+    fn test_verified_status_serde_form() {
+        // snake_case wire form must match the Python VerifiedStatus values.
+        assert_eq!(
+            serde_json::to_string(&VerifiedStatus::Verified).unwrap(),
+            r#""verified""#
+        );
+        assert_eq!(
+            serde_json::to_string(&VerifiedStatus::Stale).unwrap(),
+            r#""stale""#
+        );
+        assert_eq!(
+            serde_json::to_string(&VerifiedStatus::Unverifiable).unwrap(),
+            r#""unverifiable""#
+        );
+        assert_eq!(
+            serde_json::to_string(&VerifiedStatus::NotApplicable).unwrap(),
+            r#""not_applicable""#
+        );
+        let parsed: VerifiedStatus =
+            serde_json::from_str(r#""not_applicable""#).unwrap();
+        assert_eq!(parsed, VerifiedStatus::NotApplicable);
+    }
+
+    #[test]
+    fn test_bullet_metadata_default_verification_fields() {
+        let b = BulletMetadata::default();
+        assert!(b.anchors.is_empty());
+        assert!(b.verified_status.is_none());
+        assert!(b.trust_score.is_none());
+        assert!(b.verified_at.is_none());
+    }
+
+    #[test]
+    fn test_bullet_metadata_with_anchor_roundtrip() {
+        let mut b = BulletMetadata::new("with anchor".to_string());
+        b.anchors.push(sample_anchor());
+        b.verified_status = Some(VerifiedStatus::Verified);
+        b.trust_score = Some(1.0);
+        b.verified_at = Some(
+            chrono::DateTime::parse_from_rfc3339("2026-04-24T13:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        );
+
+        let json = serde_json::to_string(&b).expect("serialize");
+        let restored: BulletMetadata =
+            serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(restored.anchors.len(), 1);
+        assert_eq!(restored.anchors[0], sample_anchor());
+        assert_eq!(restored.verified_status, Some(VerifiedStatus::Verified));
+        assert_eq!(restored.trust_score, Some(1.0));
+        assert_eq!(restored.verified_at, b.verified_at);
+    }
+
+    #[test]
+    fn test_bullet_metadata_legacy_last_verified_at_alias() {
+        // Pre-R099 JSON used `last_verified_at`; the serde alias must keep
+        // that loadable as the renamed `verified_at`.
+        let json_str = r#"{
+            "id": "550e8400-e29b-41d4-a716-446655440000",
+            "content": "legacy",
+            "hash": "abc",
+            "section": "general",
+            "knowledge_type": "method",
+            "instructivity_score": 50,
+            "recall_count": 0,
+            "last_recall": null,
+            "last_verified_at": "2026-01-01T00:00:00Z",
+            "decay_weight": 1.0,
+            "related_tools": [],
+            "related_files": [],
+            "key_entities": [],
+            "tags": [],
+            "distilled_rule": null,
+            "source_type": "interaction",
+            "scope": "global",
+            "schema_version": 1,
+            "incompatible_tags": [],
+            "metadata": {},
+            "user_id": null,
+            "agent_id": null,
+            "run_id": null,
+            "created_at": "2026-03-16T00:00:00Z",
+            "updated_at": "2026-03-16T00:00:00Z"
+        }"#;
+        let b: BulletMetadata =
+            serde_json::from_str(json_str).expect("alias must apply");
+        assert!(b.verified_at.is_some());
+        assert_eq!(
+            b.verified_at.unwrap().to_rfc3339(),
+            "2026-01-01T00:00:00+00:00"
+        );
+        // New R099 fields default cleanly when absent.
+        assert!(b.anchors.is_empty());
+        assert!(b.verified_status.is_none());
+        assert!(b.trust_score.is_none());
+    }
+
+    #[test]
+    fn test_bullet_metadata_pre_r099_no_verification_keys() {
+        // Pre-R099 row without any of the new keys must still load.
+        let json_str = r#"{
+            "id": "550e8400-e29b-41d4-a716-446655440000",
+            "content": "legacy",
+            "hash": "abc",
+            "section": "general",
+            "knowledge_type": "method",
+            "instructivity_score": 50,
+            "recall_count": 0,
+            "last_recall": null,
+            "decay_weight": 1.0,
+            "related_tools": [],
+            "related_files": [],
+            "key_entities": [],
+            "tags": [],
+            "distilled_rule": null,
+            "source_type": "interaction",
+            "scope": "global",
+            "schema_version": 1,
+            "incompatible_tags": [],
+            "metadata": {},
+            "user_id": null,
+            "agent_id": null,
+            "run_id": null,
+            "created_at": "2026-03-16T00:00:00Z",
+            "updated_at": "2026-03-16T00:00:00Z"
+        }"#;
+        let b: BulletMetadata =
+            serde_json::from_str(json_str).expect("backward compat");
+        assert!(b.anchors.is_empty());
+        assert!(b.verified_at.is_none());
+        assert!(b.verified_status.is_none());
+        assert!(b.trust_score.is_none());
     }
 
     #[test]

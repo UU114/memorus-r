@@ -35,7 +35,7 @@ pub fn compute_freshness(bullet: &BulletMetadata) -> FreshnessInfo {
     let age_days = ((now - bullet.created_at).num_seconds().max(0) as f64 / 86400.0) as u32;
 
     let verified_recently = bullet
-        .last_verified_at
+        .verified_at
         .map(|v| (now - v).num_days() < 7)
         .unwrap_or(false);
 
@@ -70,7 +70,7 @@ pub fn compute_freshness(bullet: &BulletMetadata) -> FreshnessInfo {
 
     FreshnessInfo {
         age_days,
-        last_verified_at: bullet.last_verified_at,
+        last_verified_at: bullet.verified_at,
         staleness_warning,
     }
 }
@@ -126,7 +126,7 @@ mod tests {
     fn test_verified_recently_reduces_severity() {
         let mut bullet = make_aged_bullet(10);
         // Mark as verified 2 days ago (within 7-day window)
-        bullet.last_verified_at = Some(Utc::now() - Duration::days(2));
+        bullet.verified_at = Some(Utc::now() - Duration::days(2));
 
         let info = compute_freshness(&bullet);
         // 10-day-old bullet that was verified 2 days ago should get tier 1 (mild)
