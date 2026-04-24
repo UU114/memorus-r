@@ -12,7 +12,7 @@ use crate::config::MemoryConfig;
 use crate::error::{MemoryError, Result};
 use crate::filter::{CompareOp, FilterExpression};
 use crate::memory::{AddResult, AddResultItem, MemoryEvent, SearchResult, UpdateResult};
-use crate::models::BulletMetadata;
+use crate::models::{Anchor, BulletMetadata};
 use crate::traits::embedder::{Embedder, MemoryAction};
 use crate::traits::llm_provider::{LlmProvider, LlmResponse, Message};
 use crate::traits::reranker::{Document, Reranker};
@@ -140,6 +140,27 @@ impl MemoryCrudEngine {
         metadata: Option<HashMap<String, Value>>,
         infer: bool,
     ) -> Result<AddResult> {
+        // Delegate to the anchors-aware variant with no anchors.
+        self.add_with_anchors(content, user_id, agent_id, run_id, metadata, infer, Vec::new())
+            .await
+    }
+
+    /// Variant of [`Self::add`] that persists [`Anchor`]s alongside the
+    /// stored Bullet (STORY-R100). Callers that already extracted anchors
+    /// (e.g., the Reflector pipeline) pass them in here; the anchors end
+    /// up on every fact row produced by this call (single row for raw
+    /// add, or N rows when `infer=true`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_with_anchors(
+        &self,
+        content: &str,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+        run_id: Option<&str>,
+        metadata: Option<HashMap<String, Value>>,
+        infer: bool,
+        anchors: Vec<Anchor>,
+    ) -> Result<AddResult> {
         self.ensure_collection().await?;
 
         // Determine facts to store: either LLM-extracted or raw content
@@ -159,6 +180,9 @@ impl MemoryCrudEngine {
             if let Some(ref extra) = metadata {
                 bullet.metadata = extra.clone();
             }
+            // STORY-R100 — attach caller-provided anchors. Cloned per-row
+            // so multi-fact inserts (`infer=true`) all persist the same set.
+            bullet.anchors = anchors.clone();
 
             // Generate embedding if embedder is available
             let embedding = if let Some(ref embedder) = self.embedder {
@@ -794,6 +818,15 @@ pub fn bullet_to_payload(bullet: &BulletMetadata) -> Payload {
         Value::String(bullet.updated_at.to_rfc3339()),
     );
 
+    // STORY-R100 — anchors persisted as JSON so the Verifier (R101) can
+    // re-hydrate them. `skip_serializing_if` in the struct already skips
+    // the empty case during full-struct serde; here we emit `[]` for
+    // parity with the HashMap payload contract.
+    payload.insert(
+        "anchors".to_string(),
+        serde_json::to_value(&bullet.anchors).unwrap_or(Value::Array(Vec::new())),
+    );
+
     payload
 }
 
@@ -912,6 +945,14 @@ pub fn payload_to_bullet(
     if let Some(Value::String(s)) = payload.get("updated_at") {
         if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
             bullet.updated_at = dt.with_timezone(&Utc);
+        }
+    }
+
+    // STORY-R100 — rehydrate anchors from payload. Missing / unparseable
+    // entries degrade silently to an empty vec so legacy rows load cleanly.
+    if let Some(v) = payload.get("anchors") {
+        if let Ok(anchors) = serde_json::from_value::<Vec<Anchor>>(v.clone()) {
+            bullet.anchors = anchors;
         }
     }
 

@@ -4,11 +4,14 @@
 //! that are compact, tagged, and ready for the Curator pipeline.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
+use chrono::Utc;
 use regex::Regex;
 
-use memorus_core::models::{KnowledgeType, MemoryCategory, Section, SourceRef, SourceType};
+use memorus_core::models::{Anchor, KnowledgeType, MemoryCategory, Section, SourceRef, SourceType};
 
+use crate::reflector::anchor::extract_anchors;
 use crate::reflector::stage3_privacy::SanitizedCandidate;
 
 // ---------------------------------------------------------------------------
@@ -45,6 +48,10 @@ pub struct CandidateBullet {
     /// produced this candidate. Preserved through the Curator when the
     /// candidate is merged into an existing bullet.
     pub sources: Vec<SourceRef>,
+    /// STORY-R100 — region anchors captured at ingest time. Defaults to
+    /// an empty vec so callers can iterate unconditionally; populated by
+    /// [`Stage4Distiller`] when a project_root is configured.
+    pub anchors: Vec<Anchor>,
 }
 
 // ---------------------------------------------------------------------------
@@ -56,6 +63,9 @@ pub struct Stage4Distiller {
     max_content_len: usize,
     max_code_lines: usize,
     generate_rule: bool,
+    /// STORY-R100 — resolved project root used for anchor path validation.
+    /// When `None`, anchor extraction is skipped entirely (never fails).
+    project_root: Option<PathBuf>,
 }
 
 impl Stage4Distiller {
@@ -65,6 +75,24 @@ impl Stage4Distiller {
             max_content_len,
             max_code_lines,
             generate_rule,
+            project_root: None,
+        }
+    }
+
+    /// Variant constructor that also binds a `project_root` for anchor
+    /// extraction. Call this from `Reflector::new` when the `AceConfig`
+    /// carries a configured `VerificationConfig.project_root`.
+    pub fn with_project_root(
+        max_content_len: usize,
+        max_code_lines: usize,
+        generate_rule: bool,
+        project_root: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            max_content_len,
+            max_code_lines,
+            generate_rule,
+            project_root,
         }
     }
 
@@ -110,6 +138,13 @@ impl Stage4Distiller {
             serde_json::json!(candidate.filtered_items.len()),
         );
 
+        // STORY-R100 — best-effort anchor extraction. ``extract_anchors``
+        // never panics or propagates errors; returns `[]` on any failure.
+        let anchors = match &self.project_root {
+            Some(root) => extract_anchors(&candidate.content_hint, root, Utc::now()),
+            None => Vec::new(),
+        };
+
         CandidateBullet {
             content,
             code_content,
@@ -126,6 +161,7 @@ impl Stage4Distiller {
             metadata,
             embedding: None,
             sources: candidate.sources,
+            anchors,
         }
     }
 }
@@ -136,6 +172,7 @@ impl Default for Stage4Distiller {
             max_content_len: 500,
             max_code_lines: 3,
             generate_rule: true,
+            project_root: None,
         }
     }
 }

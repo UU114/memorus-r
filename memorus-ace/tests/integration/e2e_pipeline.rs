@@ -556,6 +556,7 @@ fn test_curator_conflict_detection() {
         metadata: HashMap::new(),
         embedding: Some(vec![1.0, 0.0, 0.0]),
         sources: Vec::new(),
+        anchors: Vec::new(),
     };
 
     let mut existing = BulletMetadata::new("Use unwrap in production code".to_string());

@@ -289,6 +289,7 @@ mod tests {
             metadata: HashMap::new(),
             embedding: None,
             sources: Vec::new(),
+            anchors: Vec::new(),
         }
     }
 

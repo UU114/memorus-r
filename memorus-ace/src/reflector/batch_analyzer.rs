@@ -526,6 +526,9 @@ fn raw_bullet_to_candidate(
         memory_category: MemoryCategory::default(),
         embedding: None,
         sources,
+        // Batch analyzer deals with turn-history aggregates, not
+        // per-turn source events — no anchors to produce here.
+        anchors: Vec::new(),
     })
 }
 
@@ -585,6 +588,8 @@ fn default_fallback(entry: &InboxEntry) -> Vec<CandidateBullet> {
         memory_category: MemoryCategory::default(),
         embedding: None,
         sources: vec![sr],
+        // Fallback path — bullet is a raw turn dump; no anchor context.
+        anchors: Vec::new(),
     }]
 }
 

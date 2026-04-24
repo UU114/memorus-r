@@ -1,5 +1,6 @@
 //! Reflector engine — multi-stage pipeline for knowledge extraction.
 
+pub mod anchor;
 pub mod batch_analyzer;
 pub mod hybrid;
 pub mod inbox;
@@ -79,6 +80,12 @@ pub struct ReflectorConfig {
     /// Execution mode: Sync (default) or Async (fire-and-forget).
     #[serde(default)]
     pub exec_mode: ReflectorExecMode,
+    /// STORY-R100 — project root used by Stage 4 to resolve anchor paths.
+    /// When `None`, the distiller walks up from cwd to find a `.git`,
+    /// `pyproject.toml`, or `Cargo.toml` sentinel. Bound at construction
+    /// time from `AceConfig.verification.project_root`.
+    #[serde(default)]
+    pub project_root: Option<std::path::PathBuf>,
 }
 
 impl Default for ReflectorConfig {
@@ -93,6 +100,7 @@ impl Default for ReflectorConfig {
             llm_timeout_ms: 5000,
             max_bullets_per_llm: 10,
             exec_mode: ReflectorExecMode::Sync,
+            project_root: None,
         }
     }
 }
@@ -126,8 +134,12 @@ impl Reflector {
         } else {
             PrivacyEngine::with_custom_patterns(config.custom_privacy_patterns.clone())
         };
-        let distiller =
-            Stage4Distiller::new(config.max_content_len, config.max_code_lines, true);
+        let distiller = Stage4Distiller::with_project_root(
+            config.max_content_len,
+            config.max_code_lines,
+            true,
+            config.project_root.clone(),
+        );
         Self {
             registry,
             scorer,

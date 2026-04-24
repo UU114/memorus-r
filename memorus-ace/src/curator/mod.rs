@@ -253,8 +253,30 @@ impl Curator {
             metadata: candidate.metadata.clone(),
             embedding: candidate.embedding.clone(),
             sources,
+            // STORY-R100 — merge anchors from both sides; dedupe by
+            // (file_path, anchor_hash) so repeated curations don't grow
+            // the list unboundedly.
+            anchors: merge_anchors(&existing.anchors, &candidate.anchors),
         }
     }
+}
+
+/// Union two anchor lists, deduping by `(file_path, anchor_hash)`.
+/// First occurrence wins so existing anchors keep their original
+/// `created_at`.
+fn merge_anchors(
+    existing: &[memorus_core::models::Anchor],
+    new: &[memorus_core::models::Anchor],
+) -> Vec<memorus_core::models::Anchor> {
+    let mut out: Vec<memorus_core::models::Anchor> = Vec::new();
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    for anchor in existing.iter().chain(new.iter()) {
+        let key = (anchor.file_path.clone(), anchor.anchor_hash.clone());
+        if seen.insert(key) {
+            out.push(anchor.clone());
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -478,6 +500,7 @@ mod tests {
             metadata: HashMap::new(),
             embedding: None,
             sources: Vec::new(),
+            anchors: Vec::new(),
         }
     }
 

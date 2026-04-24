@@ -133,6 +133,9 @@ impl LlmBulletRaw {
             metadata,
             embedding: None,
             sources: Vec::new(),
+            // LLM-produced bullets don't carry per-turn anchor context —
+            // the anchor extraction happens in the rules-stage distiller.
+            anchors: Vec::new(),
         }
     }
 }
