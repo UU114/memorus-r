@@ -8,6 +8,8 @@
 
 pub mod conflict;
 pub mod dedup;
+pub mod executor;
+pub mod orchestrator;
 
 use std::collections::HashSet;
 
@@ -376,6 +378,55 @@ impl Default for Curator {
     fn default() -> Self {
         Self::new(CuratorConfig::default())
     }
+}
+
+// ---------------------------------------------------------------------------
+// Supersede edge hook (STORY-R096)
+// ---------------------------------------------------------------------------
+
+/// Describe a single Supersede action for edge-recording purposes.
+///
+/// The struct is intentionally decoupled from `MergeAction` so it can be
+/// emitted by either the inline Curator flow OR R094's Idle Orchestrator
+/// Curator executor. Callers write the actual edge into an `EdgeStore`
+/// via `memorus_providers::edges::write_supersedes_edge`.
+#[derive(Debug, Clone)]
+pub struct SupersedeRecord {
+    /// ID of the bullet being replaced (the "old" one).
+    pub existing_id: Uuid,
+    /// ID of the new/merged bullet that replaces it.
+    pub new_id: Uuid,
+}
+
+impl SupersedeRecord {
+    /// Construct a new record; caller guarantees `existing_id != new_id`.
+    pub fn new(existing_id: Uuid, new_id: Uuid) -> Self {
+        Self {
+            existing_id,
+            new_id,
+        }
+    }
+}
+
+/// Build `SupersedeRecord`s from a Curator `CurateResult.to_merge` list.
+///
+/// *new_ids* maps each existing bullet UUID to the replacement UUID.
+/// Entries whose `existing_id == new_id` are dropped (they would become
+/// self-loops in the edge graph).
+pub fn supersedes_from_merges(
+    merges: &[MergeAction],
+    new_ids: &std::collections::HashMap<Uuid, Uuid>,
+) -> Vec<SupersedeRecord> {
+    merges
+        .iter()
+        .filter_map(|m| {
+            let new_id = new_ids.get(&m.existing_id).copied()?;
+            if new_id == m.existing_id {
+                return None;
+            }
+            Some(SupersedeRecord::new(m.existing_id, new_id))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------

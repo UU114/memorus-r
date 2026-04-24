@@ -280,6 +280,9 @@ pub struct AceConfig {
     pub decay: DecayConfig,
     #[serde(default)]
     pub retrieval: RetrievalConfig,
+    /// IdleOrchestrator / Consolidate pipeline (STORY-R094).
+    #[serde(default)]
+    pub consolidate: ConsolidateConfig,
 }
 
 impl Default for AceConfig {
@@ -290,6 +293,7 @@ impl Default for AceConfig {
             curator: CuratorConfig::default(),
             decay: DecayConfig::default(),
             retrieval: RetrievalConfig::default(),
+            consolidate: ConsolidateConfig::default(),
         }
     }
 }
@@ -358,6 +362,86 @@ impl Default for DecayConfig {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Consolidate configuration (STORY-R094)
+// ---------------------------------------------------------------------------
+
+fn default_consolidate_check_interval() -> u64 {
+    600
+}
+fn default_consolidate_min_idle() -> u64 {
+    180
+}
+fn default_consolidate_min_gap() -> u64 {
+    1800
+}
+fn default_consolidate_max_per_pass() -> usize {
+    5000
+}
+fn default_consolidate_log_path() -> String {
+    ".ace/log.md".to_string()
+}
+fn default_consolidate_review_queue_path() -> String {
+    ".ace/review_queue.jsonl".to_string()
+}
+fn default_auto_supersede_min_confidence() -> f64 {
+    0.85
+}
+fn default_review_queue_min_confidence() -> f64 {
+    0.50
+}
+
+/// Three-tier conflict triage thresholds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsolidateConflictConfig {
+    #[serde(default = "default_auto_supersede_min_confidence")]
+    pub auto_supersede_min_confidence: f64,
+    #[serde(default = "default_review_queue_min_confidence")]
+    pub review_queue_min_confidence: f64,
+}
+
+impl Default for ConsolidateConflictConfig {
+    fn default() -> Self {
+        Self {
+            auto_supersede_min_confidence: default_auto_supersede_min_confidence(),
+            review_queue_min_confidence: default_review_queue_min_confidence(),
+        }
+    }
+}
+
+/// IdleOrchestrator + Consolidate Executor configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsolidateConfig {
+    #[serde(default = "default_consolidate_check_interval")]
+    pub check_interval_secs: u64,
+    #[serde(default = "default_consolidate_min_idle")]
+    pub min_idle_secs: u64,
+    #[serde(default = "default_consolidate_min_gap")]
+    pub min_gap_secs: u64,
+    #[serde(default = "default_consolidate_max_per_pass")]
+    pub max_per_pass: usize,
+    #[serde(default = "default_consolidate_log_path")]
+    pub log_path: String,
+    #[serde(default = "default_consolidate_review_queue_path")]
+    pub review_queue_path: String,
+    #[serde(default)]
+    pub conflict: ConsolidateConflictConfig,
+}
+
+impl Default for ConsolidateConfig {
+    fn default() -> Self {
+        Self {
+            check_interval_secs: default_consolidate_check_interval(),
+            min_idle_secs: default_consolidate_min_idle(),
+            min_gap_secs: default_consolidate_min_gap(),
+            max_per_pass: default_consolidate_max_per_pass(),
+            log_path: default_consolidate_log_path(),
+            review_queue_path: default_consolidate_review_queue_path(),
+            conflict: ConsolidateConflictConfig::default(),
+        }
+    }
+}
+
 /// Retrieval scoring weights and budget.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievalConfig {
@@ -371,6 +455,9 @@ pub struct RetrievalConfig {
     pub decay_weight: f64,
     #[serde(default = "default_token_budget")]
     pub token_budget: usize,
+    /// Generator graph-aware expansion (STORY-R096).
+    #[serde(default)]
+    pub graph_expansion: GraphExpansionConfig,
 }
 
 impl Default for RetrievalConfig {
@@ -381,6 +468,70 @@ impl Default for RetrievalConfig {
             frequency_weight: default_weight(),
             decay_weight: default_weight(),
             token_budget: default_token_budget(),
+            graph_expansion: GraphExpansionConfig::default(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Graph expansion configuration (STORY-R096)
+// ---------------------------------------------------------------------------
+
+fn default_graph_expansion_enabled() -> bool {
+    true
+}
+fn default_graph_expand_hops() -> u8 {
+    1
+}
+fn default_graph_k_expand() -> usize {
+    5
+}
+fn default_graph_score_weight() -> f64 {
+    0.3
+}
+fn default_graph_co_recall_delta() -> f64 {
+    0.1
+}
+fn default_graph_co_recall_max() -> f64 {
+    1.0
+}
+fn default_graph_monthly_decay() -> f64 {
+    0.95
+}
+
+/// Generator graph-aware retrieval expansion (R096).
+///
+/// When `enabled` is `false`, the Generator is byte-identical to its
+/// pre-R096 behavior.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphExpansionConfig {
+    #[serde(default = "default_graph_expansion_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_graph_expand_hops")]
+    pub expand_hops: u8,
+    #[serde(default = "default_graph_k_expand")]
+    pub k_expand: usize,
+    #[serde(default = "default_graph_score_weight")]
+    pub graph_score_weight: f64,
+    #[serde(default = "default_graph_co_recall_delta")]
+    pub co_recall_delta: f64,
+    #[serde(default = "default_graph_co_recall_max")]
+    pub co_recall_max_weight: f64,
+    /// Consumed by R094's IdleOrchestrator; Generator never schedules decay.
+    #[serde(default = "default_graph_monthly_decay")]
+    pub monthly_decay_factor: f64,
+}
+
+impl Default for GraphExpansionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_graph_expansion_enabled(),
+            expand_hops: default_graph_expand_hops(),
+            k_expand: default_graph_k_expand(),
+            graph_score_weight: default_graph_score_weight(),
+            co_recall_delta: default_graph_co_recall_delta(),
+            co_recall_max_weight: default_graph_co_recall_max(),
+            monthly_decay_factor: default_graph_monthly_decay(),
         }
     }
 }

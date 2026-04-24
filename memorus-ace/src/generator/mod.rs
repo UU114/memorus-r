@@ -6,6 +6,7 @@
 pub mod budget;
 pub mod derivability;
 pub mod freshness;
+pub mod graph;
 pub mod keyword;
 pub mod metadata;
 pub mod scope;
@@ -13,12 +14,19 @@ pub mod scorer;
 pub mod semantic;
 pub mod verification;
 
+#[cfg(test)]
+pub(crate) mod tests_helpers;
+
 use chrono::Utc;
+use memorus_core::config::GraphExpansionConfig;
 use memorus_core::models::bullet::BulletMetadata;
 use memorus_core::models::Scope;
 use scope::ScopeConfig;
 use scorer::ScoreBreakdown;
+use std::collections::{HashMap, HashSet};
 use tracing::debug;
+
+use self::graph::{EdgeProvider, GraphNeighbor};
 
 /// Search mode indicating whether the Generator operates with full or degraded capabilities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +137,10 @@ impl Generator {
     ///
     /// Takes pre-fetched bullets (the caller is responsible for fetching them
     /// from a VectorStore). This decoupled design improves testability.
+    ///
+    /// Callers wanting graph-aware retrieval (STORY-R096) should use
+    /// [`Generator::search_with_graph`] instead, which layers an
+    /// Adamic-Adar expansion stage on top of this method's output.
     pub fn search(
         &self,
         query: &str,
@@ -191,6 +203,95 @@ impl Generator {
         } else {
             results
         }
+    }
+
+    /// Search + graph expansion (STORY-R096).
+    ///
+    /// Runs [`Self::search`] to produce the base top-K, then expands 1
+    /// hop over *edges* using weighted Adamic-Adar. When
+    /// `graph_config.enabled` is `false` this method is **byte-identical**
+    /// to [`Self::search`] (same IDs, scores, and order).
+    ///
+    /// The final score of each bullet becomes
+    /// `base_score + graph_config.graph_score_weight * graph_score`.
+    /// New neighbors (not in the base top-K) are pulled in via
+    /// *bullet_lookup* and inserted with `base_score = 0`.
+    pub fn search_with_graph<P: EdgeProvider>(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        bullets: &[BulletMetadata],
+        search_config: &SearchConfig,
+        edges: &P,
+        graph_config: &GraphExpansionConfig,
+    ) -> Vec<ScoredBullet> {
+        let mut base = self.search(query, query_embedding, bullets, search_config);
+        if !graph_config.enabled || base.is_empty() {
+            return base;
+        }
+
+        // Build a quick lookup for pulling in *new* neighbor bullets.
+        let by_id: HashMap<String, &BulletMetadata> =
+            bullets.iter().map(|b| (b.id.to_string(), b)).collect();
+
+        let limit = search_config.limit.min(self.config.max_results);
+        let seed_mode = if query_embedding.is_some() {
+            SearchMode::Full
+        } else {
+            SearchMode::Degraded
+        };
+
+        let seeds: Vec<(String, f64)> = base
+            .iter()
+            .map(|sb| (sb.bullet.id.to_string(), sb.final_score))
+            .collect();
+        let excluded: HashSet<String> = seeds.iter().map(|(id, _)| id.clone()).collect();
+
+        let neighbors: Vec<GraphNeighbor> = graph::expand_neighbors(
+            &seeds,
+            edges,
+            graph_config.k_expand,
+            &excluded,
+        );
+
+        if neighbors.is_empty() {
+            return base;
+        }
+
+        // Boost scores of bullets already in base.
+        base = graph::apply_graph_scores(
+            &base,
+            &neighbors,
+            graph_config.graph_score_weight,
+        );
+
+        // Append new neighbors (those not in base).
+        let existing_ids: HashSet<String> =
+            base.iter().map(|sb| sb.bullet.id.to_string()).collect();
+        for neigh in &neighbors {
+            if existing_ids.contains(&neigh.bullet_id) {
+                continue;
+            }
+            let Some(bullet) = by_id.get(neigh.bullet_id.as_str()) else {
+                continue;
+            };
+            let stub = graph::scored_bullet_for_new_neighbor(
+                (*bullet).clone(),
+                neigh.graph_score,
+                graph_config.graph_score_weight,
+                seed_mode,
+            );
+            base.push(stub);
+        }
+
+        // Re-sort and re-truncate.
+        base.sort_by(|a, b| {
+            b.final_score
+                .partial_cmp(&a.final_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        base.truncate(limit);
+        base
     }
 
     /// Tokenize a query string into lowercase tokens.

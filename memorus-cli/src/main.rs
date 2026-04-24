@@ -133,6 +133,19 @@ pub enum Commands {
         #[command(subcommand)]
         command: commands::purpose::PurposeCommand,
     },
+
+    /// Run corpus consolidation (merge duplicates, triage conflicts)
+    Consolidate {
+        /// Force-run a consolidate pass immediately.
+        #[arg(long)]
+        now: bool,
+    },
+
+    /// Inspect and process the consolidate review queue
+    Review {
+        #[command(subcommand)]
+        command: commands::review::ReviewCommand,
+    },
 }
 
 /// Team subcommands for team memory management.

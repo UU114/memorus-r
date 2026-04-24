@@ -13,6 +13,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
+use memorus_ace::curator::executor::{
+    ExecutionReport, MemoryAdapter, MetadataPatch,
+};
+use memorus_ace::curator::orchestrator::{IdleOrchestrator, LoadBulletsFn};
+use memorus_ace::curator::CuratorConfig;
+use memorus_core::config::ConsolidateConfig;
+use memorus_core::models::BulletMetadata;
 use tokio::sync::{Notify, RwLock};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -21,6 +28,21 @@ use tracing::{debug, error, info, warn};
 use self::error::{DaemonError, Result};
 use self::ipc::{IpcListener, read_line, write_line};
 use self::protocol::{RpcMethod, RpcRequest, RpcResponse};
+
+/// Placeholder backend used until the daemon gains a real storage layer.
+///
+/// The executor calls `get_bullet` first on every path and skips on
+/// `None`, so a `NoopAdapter` makes the orchestrator a safe no-op for
+/// now. Replace this once the daemon hosts the real Memory service.
+pub struct NoopAdapter;
+
+impl MemoryAdapter for NoopAdapter {
+    fn get_bullet(&self, _id: &uuid::Uuid) -> Option<BulletMetadata> {
+        None
+    }
+    fn update_metadata(&self, _id: &uuid::Uuid, _patch: MetadataPatch) {}
+    fn mark_deleted(&self, _id: &uuid::Uuid, _when: chrono::DateTime<Utc>) {}
+}
 
 /// Configuration for the daemon process.
 #[derive(Debug, Clone)]
@@ -31,6 +53,10 @@ pub struct DaemonConfig {
     pub pid_path: PathBuf,
     /// IPC socket/pipe path.
     pub socket_path: String,
+    /// Consolidate / IdleOrchestrator config (STORY-R094).
+    pub consolidate: ConsolidateConfig,
+    /// Curator config forwarded to the orchestrator's internal scan.
+    pub curator: CuratorConfig,
 }
 
 impl Default for DaemonConfig {
@@ -39,6 +65,8 @@ impl Default for DaemonConfig {
             idle_timeout_secs: 300,
             pid_path: ipc::default_pid_path(),
             socket_path: ipc::default_ipc_path(),
+            consolidate: ConsolidateConfig::default(),
+            curator: CuratorConfig::default(),
         }
     }
 }
@@ -57,17 +85,26 @@ pub struct DaemonServer {
     last_activity: Arc<RwLock<Instant>>,
     shutdown_signal: Arc<Notify>,
     config: DaemonConfig,
+    orchestrator: Arc<IdleOrchestrator<NoopAdapter>>,
 }
 
 impl DaemonServer {
     /// Create a new daemon server with the given configuration.
     pub fn new(config: DaemonConfig) -> Self {
+        let load_bullets: LoadBulletsFn = Box::new(|| Vec::<BulletMetadata>::new());
+        let orchestrator = Arc::new(IdleOrchestrator::new(
+            config.consolidate.clone(),
+            config.curator.clone(),
+            Arc::new(NoopAdapter),
+            load_bullets,
+        ));
         Self {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             idle_timeout: Duration::from_secs(config.idle_timeout_secs),
             last_activity: Arc::new(RwLock::new(Instant::now())),
             shutdown_signal: Arc::new(Notify::new()),
             config,
+            orchestrator,
         }
     }
 
@@ -93,11 +130,16 @@ impl DaemonServer {
         // 4. Spawn idle watchdog
         let watchdog = server.spawn_idle_watchdog();
 
+        // 4b. Spawn IdleOrchestrator (STORY-R094)
+        let orch_handle = server.spawn_orchestrator();
+
         // 5. Accept loop (runs until shutdown)
         let accept_result = server.accept_loop(&listener).await;
 
         // 6. Cleanup
         watchdog.abort();
+        server.orchestrator.stop_signal().notify_one();
+        orch_handle.abort();
         Self::remove_pid(&server.config.pid_path)?;
         info!("Daemon stopped");
 
@@ -117,11 +159,13 @@ impl DaemonServer {
                             let sessions = self.sessions.clone();
                             let last_activity = self.last_activity.clone();
                             let shutdown_signal = self.shutdown_signal.clone();
+                            let orchestrator = self.orchestrator.clone();
                             tokio::spawn(async move {
                                 let handler = ConnectionHandler {
                                     sessions,
                                     last_activity,
                                     shutdown_signal,
+                                    orchestrator,
                                 };
                                 if let Err(e) = handler.handle(stream).await {
                                     match e {
@@ -202,6 +246,30 @@ impl DaemonServer {
         Ok(())
     }
 
+    /// Spawn the IdleOrchestrator task (STORY-R094).
+    fn spawn_orchestrator(&self) -> JoinHandle<()> {
+        let orch = self.orchestrator.clone();
+        let sessions = self.sessions.clone();
+        let empty_fn: memorus_ace::curator::orchestrator::SessionsEmptyFn =
+            Arc::new(move || {
+                let sessions = sessions.clone();
+                Box::pin(async move { sessions.read().await.is_empty() })
+            });
+        tokio::spawn(async move {
+            orch.run_forever(empty_fn).await;
+        })
+    }
+
+    /// Force-run consolidate via the orchestrator (used by the RPC).
+    pub async fn run_consolidate_now(&self) -> Option<ExecutionReport> {
+        self.orchestrator.run_once(true).await
+    }
+
+    /// Read-only access to the orchestrator (useful for tests).
+    pub fn orchestrator(&self) -> Arc<IdleOrchestrator<NoopAdapter>> {
+        self.orchestrator.clone()
+    }
+
     /// Spawn an idle watchdog task that shuts down the daemon when no sessions
     /// are active and the last activity is older than the idle timeout.
     fn spawn_idle_watchdog(&self) -> JoinHandle<()> {
@@ -243,7 +311,29 @@ impl DaemonServer {
         shutdown_signal: &Notify,
         req: &RpcRequest,
     ) -> RpcResponse {
+        Self::handle_request_with_orchestrator(
+            sessions,
+            last_activity,
+            shutdown_signal,
+            None,
+            req,
+        )
+        .await
+    }
+
+    /// Variant with an optional orchestrator reference so
+    /// `consolidate_now` requests can be routed.
+    pub async fn handle_request_with_orchestrator(
+        sessions: &RwLock<HashMap<String, SessionInfo>>,
+        last_activity: &RwLock<Instant>,
+        shutdown_signal: &Notify,
+        orchestrator: Option<&Arc<IdleOrchestrator<NoopAdapter>>>,
+        req: &RpcRequest,
+    ) -> RpcResponse {
         Self::touch_activity(last_activity).await;
+        if let Some(orch) = orchestrator {
+            orch.touch().await;
+        }
 
         match req.resolve_method() {
             Some(RpcMethod::Ping) => RpcResponse::ok(req.id, serde_json::json!("pong")),
@@ -297,6 +387,34 @@ impl DaemonServer {
                 }
             }
 
+            Some(RpcMethod::ConsolidateNow) => match orchestrator {
+                Some(orch) => match orch.run_once(true).await {
+                    Some(report) => RpcResponse::ok(
+                        req.id,
+                        serde_json::json!({
+                            "merged_groups": report.merged_groups,
+                            "merged_bullets_total": report.merged_bullets_total,
+                            "soft_deleted": report.soft_deleted,
+                            "auto_supersede": report.auto_supersede,
+                            "queued_for_review": report.queued_for_review,
+                            "marked_conflict": report.marked_conflict,
+                            "duration_seconds": report.duration_seconds,
+                            "errors": report.errors,
+                        }),
+                    ),
+                    None => RpcResponse::error(
+                        req.id,
+                        protocol::INTERNAL_ERROR,
+                        "consolidate did not produce a report",
+                    ),
+                },
+                None => RpcResponse::error(
+                    req.id,
+                    protocol::INTERNAL_ERROR,
+                    "orchestrator unavailable",
+                ),
+            },
+
             Some(RpcMethod::Shutdown) => {
                 info!("Shutdown requested via RPC");
                 shutdown_signal.notify_one();
@@ -318,6 +436,7 @@ struct ConnectionHandler {
     sessions: Arc<RwLock<HashMap<String, SessionInfo>>>,
     last_activity: Arc<RwLock<Instant>>,
     shutdown_signal: Arc<Notify>,
+    orchestrator: Arc<IdleOrchestrator<NoopAdapter>>,
 }
 
 impl ConnectionHandler {
@@ -341,10 +460,11 @@ impl ConnectionHandler {
                 }
             };
 
-            let resp = DaemonServer::handle_request(
+            let resp = DaemonServer::handle_request_with_orchestrator(
                 &self.sessions,
                 &self.last_activity,
                 &self.shutdown_signal,
+                Some(&self.orchestrator),
                 &req,
             )
             .await;

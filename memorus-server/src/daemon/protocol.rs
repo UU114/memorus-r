@@ -48,6 +48,7 @@ pub enum RpcMethod {
     Curate,
     SessionRegister,
     SessionUnregister,
+    ConsolidateNow,
     Shutdown,
 }
 
@@ -60,6 +61,7 @@ impl RpcMethod {
             "curate" => Some(RpcMethod::Curate),
             "session_register" => Some(RpcMethod::SessionRegister),
             "session_unregister" => Some(RpcMethod::SessionUnregister),
+            "consolidate_now" => Some(RpcMethod::ConsolidateNow),
             "shutdown" => Some(RpcMethod::Shutdown),
             _ => None,
         }
@@ -73,6 +75,7 @@ impl RpcMethod {
             RpcMethod::Curate => "curate",
             RpcMethod::SessionRegister => "session_register",
             RpcMethod::SessionUnregister => "session_unregister",
+            RpcMethod::ConsolidateNow => "consolidate_now",
             RpcMethod::Shutdown => "shutdown",
         }
     }
@@ -191,6 +194,10 @@ mod tests {
             RpcMethod::parse("session_unregister"),
             Some(RpcMethod::SessionUnregister)
         );
+        assert_eq!(
+            RpcMethod::parse("consolidate_now"),
+            Some(RpcMethod::ConsolidateNow)
+        );
         assert_eq!(RpcMethod::parse("shutdown"), Some(RpcMethod::Shutdown));
         assert_eq!(RpcMethod::parse("nonexistent"), None);
     }
@@ -203,6 +210,7 @@ mod tests {
             RpcMethod::Curate,
             RpcMethod::SessionRegister,
             RpcMethod::SessionUnregister,
+            RpcMethod::ConsolidateNow,
             RpcMethod::Shutdown,
         ];
         for m in &methods {

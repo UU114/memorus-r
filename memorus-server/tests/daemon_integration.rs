@@ -16,6 +16,7 @@ fn test_config(dir: &tempfile::TempDir) -> DaemonConfig {
         idle_timeout_secs: 60,
         pid_path: dir.path().join("test.pid"),
         socket_path: socket_path.to_string_lossy().to_string(),
+        ..DaemonConfig::default()
     }
 }
 
@@ -149,6 +150,7 @@ async fn test_daemon_pid_prevents_duplicate() {
         idle_timeout_secs: 60,
         pid_path: dir.path().join("test.pid"),
         socket_path: socket_path.clone(),
+        ..DaemonConfig::default()
     };
 
     // Start first daemon
