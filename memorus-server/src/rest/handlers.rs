@@ -93,6 +93,10 @@ pub async fn search_memories(
             content: r.memory,
             score: r.score,
             metadata: r.metadata,
+            // STORY-R102 — forward verifier fields so REST clients get the
+            // same trust signal as the Python / MCP paths.
+            verified_status: r.verified_status,
+            trust_score: r.trust_score,
         })
         .collect();
 

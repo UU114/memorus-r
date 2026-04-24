@@ -254,12 +254,28 @@ async fn handle_search_memory(
     let items: Vec<Value> = results
         .iter()
         .map(|r| {
-            json!({
+            // STORY-R102 — include verified_status / trust_score when the
+            // verifier populated them. Absent keys preserve the pre-R102
+            // MCP response shape for verifier-off deployments.
+            let mut row = json!({
                 "id": r.id,
                 "memory": r.memory,
                 "score": r.score,
                 "metadata": r.metadata,
-            })
+            });
+            if let Some(obj) = row.as_object_mut() {
+                if let Some(status) = r.verified_status {
+                    if let Ok(v) = serde_json::to_value(status) {
+                        obj.insert("verified_status".to_string(), v);
+                    }
+                }
+                if let Some(trust) = r.trust_score {
+                    if let Some(n) = serde_json::Number::from_f64(trust as f64) {
+                        obj.insert("trust_score".to_string(), Value::Number(n));
+                    }
+                }
+            }
+            row
         })
         .collect();
 

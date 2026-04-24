@@ -12,11 +12,13 @@ use crate::config::MemorusConfig;
 use crate::engine::MemoryCrudEngine;
 use crate::error::{MemoryError, Result};
 use crate::filter::FilterExpression;
+use crate::models::bullet::VerifiedStatus;
 use crate::traits::embedder::{Embedder, MockEmbedder};
 use crate::traits::llm_provider::LlmProvider;
 use crate::traits::reranker::Reranker;
 use crate::traits::vector_store::mock::MockVectorStore;
 use crate::traits::vector_store::VectorStore;
+use crate::traits::verifier::Verifier;
 
 // ---------------------------------------------------------------------------
 // Return types
@@ -50,12 +52,26 @@ pub enum MemoryEvent {
 }
 
 /// A single search hit with relevance score.
+///
+/// STORY-R102 — extended with trust-layer fields populated when a
+/// [`Verifier`](crate::traits::verifier::Verifier) is wired into the engine.
+/// The two new fields default to `None` and serialise-skip when absent, so
+/// the pre-R102 JSON shape is preserved for verifier-off deployments and
+/// legacy consumers deserialise cleanly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
     pub id: String,
     pub memory: String,
     pub score: f64,
     pub metadata: HashMap<String, Value>,
+    /// Verifier-assigned status; `None` when verifier is disabled or no
+    /// verifier is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_status: Option<VerifiedStatus>,
+    /// Config-driven trust multiplier in `[0.0, 1.0]`; `None` when verifier
+    /// is disabled or the bullet is `NotApplicable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_score: Option<f32>,
 }
 
 /// Result of an `update` operation.
@@ -122,6 +138,11 @@ impl AsyncMemory {
         // No reranker by default — callers opt in via `with_components` or builder.
         let reranker: Option<Box<dyn Reranker>> = None;
 
+        // No verifier by default — STORY-R102: callers opt in via `with_components`
+        // or the builder. When absent, the search path stays byte-identical to
+        // the pre-R102 flow.
+        let verifier: Option<std::sync::Arc<dyn Verifier>> = None;
+
         // Build history manager if enabled
         #[cfg(feature = "history-sqlite")]
         let history = if config.memory.history.enabled {
@@ -135,6 +156,7 @@ impl AsyncMemory {
             embedder,
             llm,
             reranker,
+            verifier,
             #[cfg(feature = "history-sqlite")]
             history,
             config.memory.clone(),
@@ -149,14 +171,16 @@ impl AsyncMemory {
     /// Create an `AsyncMemory` with fully custom components.
     ///
     /// This is the primary constructor for production use where you have
-    /// pre-created VectorStore, Embedder, LlmProvider, and (optionally)
-    /// Reranker instances.
+    /// pre-created VectorStore, Embedder, LlmProvider, Reranker, and
+    /// (STORY-R102) Verifier instances.
+    #[allow(clippy::too_many_arguments)]
     pub async fn with_components(
         config: MemorusConfig,
         vector_store: Box<dyn VectorStore>,
         embedder: Option<Box<dyn Embedder>>,
         llm: Option<Box<dyn LlmProvider>>,
         reranker: Option<Box<dyn Reranker>>,
+        verifier: Option<std::sync::Arc<dyn Verifier>>,
         #[cfg(feature = "history-sqlite")] history: Option<crate::history::HistoryManager>,
     ) -> Result<Self> {
         let engine = MemoryCrudEngine::new(
@@ -164,6 +188,7 @@ impl AsyncMemory {
             embedder,
             llm,
             reranker,
+            verifier,
             #[cfg(feature = "history-sqlite")]
             history,
             config.memory.clone(),
@@ -293,6 +318,10 @@ pub struct AsyncMemoryBuilder {
     embedder: Option<Box<dyn Embedder>>,
     llm: Option<Box<dyn LlmProvider>>,
     reranker: Option<Box<dyn Reranker>>,
+    // STORY-R102 — optional trust-layer verifier. Held as `Arc` because the
+    // engine may fan out to async tasks; `Box<dyn Verifier>` would not suffice
+    // once we wire verifier into background pipelines downstream.
+    verifier: Option<std::sync::Arc<dyn Verifier>>,
     #[cfg(feature = "history-sqlite")]
     history: Option<crate::history::HistoryManager>,
 }
@@ -328,6 +357,14 @@ impl AsyncMemoryBuilder {
         self
     }
 
+    /// STORY-R102 — attach a trust-layer verifier. When set, the engine calls
+    /// `verify_many` on over-fetched candidates during `search()` so each
+    /// returned [`SearchResult`] carries `verified_status` + `trust_score`.
+    pub fn verifier(mut self, verifier: std::sync::Arc<dyn Verifier>) -> Self {
+        self.verifier = Some(verifier);
+        self
+    }
+
     /// Set a custom history manager.
     #[cfg(feature = "history-sqlite")]
     pub fn history(mut self, history: crate::history::HistoryManager) -> Self {
@@ -343,6 +380,7 @@ impl AsyncMemoryBuilder {
             || self.embedder.is_some()
             || self.llm.is_some()
             || self.reranker.is_some()
+            || self.verifier.is_some()
         {
             // Use provided components, falling back to defaults for missing ones
             let vector_store = self
@@ -365,6 +403,7 @@ impl AsyncMemoryBuilder {
                 embedder,
                 self.llm,
                 self.reranker,
+                self.verifier,
                 #[cfg(feature = "history-sqlite")]
                 self.history,
             )
@@ -560,11 +599,35 @@ mod tests {
             memory: "test memory".to_string(),
             score: 0.95,
             metadata: HashMap::new(),
+            verified_status: None,
+            trust_score: None,
         };
         let json = serde_json::to_string(&result).unwrap();
         let deserialized: SearchResult = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.id, "test-id");
         assert!((deserialized.score - 0.95).abs() < f64::EPSILON);
+        // STORY-R102: new fields must omit cleanly from JSON when None so
+        // verifier-off deployments keep the pre-R102 wire shape.
+        assert!(!json.contains("verified_status"), "unexpected: {json}");
+        assert!(!json.contains("trust_score"), "unexpected: {json}");
+    }
+
+    #[test]
+    fn test_search_result_serde_with_trust_fields() {
+        let result = SearchResult {
+            id: "id-2".to_string(),
+            memory: "stale memory".to_string(),
+            score: 0.42,
+            metadata: HashMap::new(),
+            verified_status: Some(VerifiedStatus::Stale),
+            trust_score: Some(0.3),
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(json.contains("\"verified_status\":\"stale\""), "{json}");
+        assert!(json.contains("\"trust_score\":0.3"), "{json}");
+        let restored: SearchResult = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.verified_status, Some(VerifiedStatus::Stale));
+        assert_eq!(restored.trust_score, Some(0.3));
     }
 
     #[tokio::test]
@@ -862,6 +925,53 @@ mod tests {
             ids_on, reversed_off,
             "rerank=Some(true) should reverse; rerank=Some(false) should not"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // STORY-R102 — Verifier builder integration
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn test_builder_accepts_verifier_and_tags_results() {
+        use crate::traits::verifier::MockVerifier;
+
+        let verifier: std::sync::Arc<dyn Verifier> =
+            std::sync::Arc::new(MockVerifier::new().with_default(VerifiedStatus::Verified));
+
+        let memory = AsyncMemory::builder()
+            .verifier(verifier)
+            .build()
+            .await
+            .unwrap();
+
+        memory
+            .add("plain content", None, None, None, None, false)
+            .await
+            .unwrap();
+
+        // Anchor-free bullets yield NotApplicable from the mock verifier.
+        let results = memory.search("content", Some(5), None, None, None).await.unwrap();
+        assert!(!results.is_empty());
+        for r in &results {
+            assert_eq!(r.verified_status, Some(VerifiedStatus::NotApplicable));
+            assert!(r.trust_score.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_builder_without_verifier_preserves_pre_r102_shape() {
+        // Regression — default builder path means no trust fields are set.
+        let memory = AsyncMemory::default_async().await.unwrap();
+        memory
+            .add("unverified content", None, None, None, None, false)
+            .await
+            .unwrap();
+        let results = memory.search("content", Some(5), None, None, None).await.unwrap();
+        assert!(!results.is_empty());
+        for r in &results {
+            assert!(r.verified_status.is_none());
+            assert!(r.trust_score.is_none());
+        }
     }
 
     #[tokio::test]

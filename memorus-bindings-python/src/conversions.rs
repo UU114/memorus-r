@@ -103,6 +103,10 @@ pub fn bullets_to_pylist<'py>(
 // ---------------------------------------------------------------------------
 
 /// Convert a SearchResult to a Python dict.
+///
+/// STORY-R102 — when verifier is active, also emits `verified_status` and
+/// `trust_score` keys. Absent fields stay absent on the Python side so the
+/// pre-R102 dict shape is preserved for verifier-off deployments.
 pub fn search_result_to_pydict<'py>(
     py: Python<'py>,
     result: &SearchResult,
@@ -112,6 +116,20 @@ pub fn search_result_to_pydict<'py>(
     dict.set_item("memory", &result.memory)?;
     dict.set_item("score", result.score)?;
     dict.set_item("metadata", json_map_to_pydict(py, &result.metadata)?)?;
+    if let Some(status) = result.verified_status {
+        // Reuse the enum's serde form so Python callers get the same
+        // "verified" / "stale" / "unverifiable" / "not_applicable" strings.
+        let status_str = match serde_json::to_value(status) {
+            Ok(serde_json::Value::String(s)) => s,
+            _ => String::new(),
+        };
+        if !status_str.is_empty() {
+            dict.set_item("verified_status", status_str)?;
+        }
+    }
+    if let Some(trust) = result.trust_score {
+        dict.set_item("trust_score", trust)?;
+    }
     Ok(dict)
 }
 
@@ -580,6 +598,8 @@ mod tests {
                 memory: "test memory".to_string(),
                 score: 0.95,
                 metadata: HashMap::new(),
+                verified_status: None,
+                trust_score: None,
             };
             let dict = search_result_to_pydict(py, &result).unwrap();
 

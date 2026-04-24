@@ -204,13 +204,29 @@ pub fn bullet_to_js(bullet: &BulletMetadata) -> Value {
 }
 
 /// Convert a SearchResult to a JS-compatible JSON value.
+///
+/// STORY-R102 — emits `verifiedStatus` and `trustScore` (camelCase for JS
+/// consumers) only when the verifier populated them. Absent keys preserve
+/// the pre-R102 shape for verifier-off deployments.
 pub fn search_result_to_js(result: &SearchResult) -> Value {
-    json!({
+    let mut obj = json!({
         "id": result.id,
         "memory": result.memory,
         "score": result.score,
         "metadata": result.metadata,
-    })
+    });
+    let map = obj.as_object_mut().expect("search_result_to_js object");
+    if let Some(status) = result.verified_status {
+        if let Ok(v) = serde_json::to_value(status) {
+            map.insert("verifiedStatus".to_string(), v);
+        }
+    }
+    if let Some(trust) = result.trust_score {
+        if let Some(n) = serde_json::Number::from_f64(trust as f64) {
+            map.insert("trustScore".to_string(), Value::Number(n));
+        }
+    }
+    obj
 }
 
 /// Convert a HistoryEntry to a JS-compatible JSON value.
@@ -461,11 +477,16 @@ mod tests {
             memory: "found memory".to_string(),
             score: 0.95,
             metadata: HashMap::new(),
+            verified_status: None,
+            trust_score: None,
         };
         let js = search_result_to_js(&result);
         assert_eq!(js["id"], "s-1");
         assert_eq!(js["memory"], "found memory");
         assert!((js["score"].as_f64().unwrap() - 0.95).abs() < f64::EPSILON);
+        // STORY-R102 — default verifier-off result must omit trust fields.
+        assert!(js.get("verifiedStatus").is_none());
+        assert!(js.get("trustScore").is_none());
     }
 
     #[test]
@@ -612,9 +633,27 @@ mod tests {
             memory: "with meta".to_string(),
             score: 0.8,
             metadata,
+            verified_status: None,
+            trust_score: None,
         };
         let js = search_result_to_js(&result);
         assert_eq!(js["metadata"]["source"], "test");
         assert_eq!(js["metadata"]["count"], 42);
+    }
+
+    #[test]
+    fn test_search_result_to_js_with_trust_fields() {
+        use memorus_core::models::bullet::VerifiedStatus;
+        let result = SearchResult {
+            id: "s-3".to_string(),
+            memory: "anchored memory".to_string(),
+            score: 0.82,
+            metadata: HashMap::new(),
+            verified_status: Some(VerifiedStatus::Stale),
+            trust_score: Some(0.3),
+        };
+        let js = search_result_to_js(&result);
+        assert_eq!(js["verifiedStatus"], "stale");
+        assert!((js["trustScore"].as_f64().unwrap() - 0.3).abs() < 1e-6);
     }
 }

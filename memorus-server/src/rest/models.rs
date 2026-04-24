@@ -60,12 +60,21 @@ pub struct SearchResponse {
 }
 
 /// Single search hit within a SearchResponse.
+///
+/// STORY-R102 — `verified_status` and `trust_score` are present only when the
+/// configured verifier populated them on the upstream [`SearchResult`].
+/// Otherwise the fields serialise-skip so the pre-R102 JSON shape is
+/// preserved for verifier-off deployments.
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
     pub id: String,
     pub content: String,
     pub score: f64,
     pub metadata: HashMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_status: Option<memorus_core::models::bullet::VerifiedStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_score: Option<f32>,
 }
 
 /// GET /api/v1/memories response.
