@@ -17,6 +17,8 @@ uuid.workspace = true
 async-trait = "0.1"
 tokio = { workspace = true }
 sha2 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+anyhow = "1"
 
 [dev-dependencies]
 chrono.workspace = true

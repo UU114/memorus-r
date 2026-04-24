@@ -283,6 +283,9 @@ pub struct AceConfig {
     /// IdleOrchestrator / Consolidate pipeline (STORY-R094).
     #[serde(default)]
     pub consolidate: ConsolidateConfig,
+    /// TopicPage aggregation layer (STORY-R097).
+    #[serde(default)]
+    pub topics: TopicsConfig,
 }
 
 impl Default for AceConfig {
@@ -294,6 +297,7 @@ impl Default for AceConfig {
             decay: DecayConfig::default(),
             retrieval: RetrievalConfig::default(),
             consolidate: ConsolidateConfig::default(),
+            topics: TopicsConfig::default(),
         }
     }
 }
@@ -613,6 +617,92 @@ impl Default for GraphExpansionConfig {
             co_recall_delta: default_graph_co_recall_delta(),
             co_recall_max_weight: default_graph_co_recall_max(),
             monthly_decay_factor: default_graph_monthly_decay(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TopicsConfig (STORY-R097)
+// ---------------------------------------------------------------------------
+
+fn default_topics_enabled() -> bool {
+    false
+}
+fn default_topics_min_cluster_size() -> usize {
+    3
+}
+fn default_topics_similarity_threshold() -> f64 {
+    0.6
+}
+fn default_topics_summary_tokens() -> usize {
+    800
+}
+fn default_topics_drift_threshold() -> f64 {
+    0.20
+}
+fn default_topics_match_threshold() -> f64 {
+    0.65
+}
+fn default_topics_llm_model() -> String {
+    "gpt-4o-mini".into()
+}
+fn default_topics_sqlite_path() -> String {
+    ".ace/topics.db".into()
+}
+fn default_topics_pages_dir() -> String {
+    ".ace/pages".into()
+}
+fn default_topics_page_score_weight() -> f64 {
+    0.7
+}
+fn default_topics_backing_score_weight() -> f64 {
+    0.3
+}
+
+/// TopicPage aggregation layer configuration.
+///
+/// Opt-in — defaults keep the Generator byte-identical to its pre-R097
+/// behaviour. Mirrors `memorus.core.config.TopicsConfig`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopicsConfig {
+    #[serde(default = "default_topics_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_topics_min_cluster_size")]
+    pub min_cluster_size: usize,
+    #[serde(default = "default_topics_similarity_threshold")]
+    pub similarity_edge_threshold: f64,
+    #[serde(default = "default_topics_summary_tokens")]
+    pub page_summary_max_tokens: usize,
+    #[serde(default = "default_topics_drift_threshold")]
+    pub page_regen_drift_threshold: f64,
+    #[serde(default = "default_topics_match_threshold")]
+    pub topic_match_threshold: f64,
+    #[serde(default = "default_topics_llm_model")]
+    pub llm_model: String,
+    #[serde(default = "default_topics_sqlite_path")]
+    pub sqlite_path: String,
+    #[serde(default = "default_topics_pages_dir")]
+    pub pages_dir: String,
+    #[serde(default = "default_topics_page_score_weight")]
+    pub page_score_weight: f64,
+    #[serde(default = "default_topics_backing_score_weight")]
+    pub backing_score_weight: f64,
+}
+
+impl Default for TopicsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_topics_enabled(),
+            min_cluster_size: default_topics_min_cluster_size(),
+            similarity_edge_threshold: default_topics_similarity_threshold(),
+            page_summary_max_tokens: default_topics_summary_tokens(),
+            page_regen_drift_threshold: default_topics_drift_threshold(),
+            topic_match_threshold: default_topics_match_threshold(),
+            llm_model: default_topics_llm_model(),
+            sqlite_path: default_topics_sqlite_path(),
+            pages_dir: default_topics_pages_dir(),
+            page_score_weight: default_topics_page_score_weight(),
+            backing_score_weight: default_topics_backing_score_weight(),
         }
     }
 }

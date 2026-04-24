@@ -47,6 +47,15 @@ pub type BatchStageFn = Arc<
         + Sync,
 >;
 
+/// Optional stage executed **after** the consolidate pipeline (STORY-R097).
+/// Boxed so callers can inject the `TopicEngine.run()` call without forcing
+/// the orchestrator to know the topic subsystem.
+pub type TopicStageFn = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// IdleOrchestrator coordinates consolidate runs inside the daemon.
 pub struct IdleOrchestrator<A: MemoryAdapter + Send + Sync + 'static> {
     config: ConsolidateConfig,
@@ -55,6 +64,8 @@ pub struct IdleOrchestrator<A: MemoryAdapter + Send + Sync + 'static> {
     load_bullets: LoadBulletsFn,
     /// Optional pre-consolidate stage (STORY-R095 BatchAnalyzer).
     batch_stage: Option<BatchStageFn>,
+    /// Optional post-consolidate stage (STORY-R097 TopicEngine).
+    topic_stage: Option<TopicStageFn>,
     /// Last-activity tick updated by `touch()`.
     last_activity: Arc<RwLock<Instant>>,
     /// Last successful run timestamp.
@@ -77,6 +88,7 @@ impl<A: MemoryAdapter + Send + Sync + 'static> IdleOrchestrator<A> {
             adapter,
             load_bullets,
             batch_stage: None,
+            topic_stage: None,
             last_activity: Arc::new(RwLock::new(Instant::now())),
             last_run: Arc::new(RwLock::new(None)),
             run_lock: Arc::new(Mutex::new(())),
@@ -87,6 +99,11 @@ impl<A: MemoryAdapter + Send + Sync + 'static> IdleOrchestrator<A> {
     /// Register a pre-consolidate stage (STORY-R095).
     pub fn set_batch_stage(&mut self, stage: BatchStageFn) {
         self.batch_stage = Some(stage);
+    }
+
+    /// Register a post-consolidate stage (STORY-R097).
+    pub fn set_topic_stage(&mut self, stage: TopicStageFn) {
+        self.topic_stage = Some(stage);
     }
 
     /// Mark the daemon as active now (called by any RPC handler).
@@ -168,6 +185,12 @@ impl<A: MemoryAdapter + Send + Sync + 'static> IdleOrchestrator<A> {
             .unwrap_or(0.0);
 
         append_consolidate_log(Path::new(&self.config.log_path), &report, start);
+
+        // STORY-R097 — post-consolidate TopicEngine pass. Failures are logged
+        // but never mask the successful consolidate report.
+        if let Some(stage) = &self.topic_stage {
+            stage().await;
+        }
 
         *self.last_run.write().await = Some(Utc::now());
         Some(report)

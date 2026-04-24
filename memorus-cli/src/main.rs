@@ -152,6 +152,12 @@ pub enum Commands {
         #[command(subcommand)]
         command: commands::inbox::InboxCommand,
     },
+
+    /// Manage TopicPage aggregation (STORY-R097)
+    Topics {
+        #[command(subcommand)]
+        command: commands::topics::TopicsCommand,
+    },
 }
 
 /// Team subcommands for team memory management.

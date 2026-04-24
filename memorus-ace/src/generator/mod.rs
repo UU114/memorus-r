@@ -468,6 +468,135 @@ impl Generator {
         base.truncate(limit);
         base
     }
+
+    /// Search with a TopicPage Stage A match prepended (STORY-R097).
+    ///
+    /// When `topics_config.enabled` is `false` this returns exactly what
+    /// `self.search(...)` would — byte-identical behaviour.
+    ///
+    /// When enabled, the caller supplies a list of
+    /// `(page_id, title_plus_summary, bullet_ids)` tuples representing
+    /// persisted TopicPages. The Generator scores those entries via the
+    /// usual keyword path; if the top match exceeds
+    /// `topics_config.topic_match_threshold`, a synthetic topic head
+    /// `ScoredBullet` is inserted at position 0 and its backing bullets
+    /// follow.
+    pub fn search_with_topics(
+        &self,
+        query: &str,
+        query_embedding: Option<&[f32]>,
+        bullets: &[BulletMetadata],
+        search_config: &SearchConfig,
+        topics_config: &memorus_core::config::TopicsConfig,
+        pages: &[TopicPageSnapshot],
+    ) -> Vec<ScoredBullet> {
+        if !topics_config.enabled || pages.is_empty() {
+            return self.search(query, query_embedding, bullets, search_config);
+        }
+
+        let query_tokens = self.tokenize(query);
+        let mut best_idx: Option<usize> = None;
+        let mut best_score = 0.0_f64;
+        for (i, p) in pages.iter().enumerate() {
+            let kw = keyword::exact_match(&query_tokens, &p.body, self.config.l1_bonus);
+            let fz = keyword::fuzzy_match(query, &p.body, self.config.l2_bonus);
+            // Same normalisation as the Python side — rough /70 cap.
+            let normalized = ((kw + fz) / 70.0).clamp(0.0, 1.0);
+            if normalized > best_score {
+                best_score = normalized;
+                best_idx = Some(i);
+            }
+        }
+
+        let Some(idx) = best_idx else {
+            return self.search(query, query_embedding, bullets, search_config);
+        };
+        if best_score < topics_config.topic_match_threshold {
+            return self.search(query, query_embedding, bullets, search_config);
+        }
+
+        let page = &pages[idx];
+        let id_set: HashSet<String> = page.bullet_ids.iter().cloned().collect();
+        let backing: Vec<BulletMetadata> = bullets
+            .iter()
+            .filter(|b| id_set.contains(&b.id.to_string()))
+            .cloned()
+            .collect();
+        if backing.is_empty() {
+            return self.search(query, query_embedding, bullets, search_config);
+        }
+
+        let mut backing_cfg = search_config.clone();
+        backing_cfg.limit = 3;
+        let mut scored_backing =
+            self.search(query, query_embedding, &backing, &backing_cfg);
+        let backing_max = scored_backing.first().map(|sb| sb.final_score).unwrap_or(0.0);
+        let final_score = topics_config.page_score_weight * best_score
+            + topics_config.backing_score_weight * backing_max;
+
+        let mut head_meta = BulletMetadata {
+            content: page.body.clone(),
+            ..Default::default()
+        };
+        head_meta
+            .metadata
+            .insert("topic_page".into(), serde_json::Value::Bool(true));
+        head_meta
+            .metadata
+            .insert("topic_id".into(), serde_json::Value::String(page.id.clone()));
+        head_meta.metadata.insert(
+            "topic_slug".into(),
+            serde_json::Value::String(page.slug.clone()),
+        );
+        head_meta.metadata.insert(
+            "title".into(),
+            serde_json::Value::String(page.title.clone()),
+        );
+        head_meta.metadata.insert(
+            "bullet_ids".into(),
+            serde_json::Value::Array(
+                page.bullet_ids
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            ),
+        );
+
+        let head = ScoredBullet {
+            verification_hints: Vec::new(),
+            freshness: freshness::FreshnessInfo {
+                age_days: 0,
+                last_verified_at: None,
+                staleness_warning: None,
+            },
+            bullet: head_meta,
+            final_score,
+            scores: scorer::ScoreBreakdown::default(),
+            mode: SearchMode::Degraded,
+            token_count: 0,
+        };
+
+        let mut results = Vec::with_capacity(1 + scored_backing.len());
+        results.push(head);
+        results.append(&mut scored_backing);
+        let limit = search_config.limit.min(self.config.max_results);
+        results.truncate(limit);
+        results
+    }
+}
+
+/// Minimal snapshot of a persisted `TopicPage` passed into
+/// [`Generator::search_with_topics`] — decouples the Generator from the
+/// `SqliteTopicStore` so unit tests can build inputs without SQLite.
+#[derive(Debug, Clone)]
+pub struct TopicPageSnapshot {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    /// Concatenation of title + summary, scored against the query as a single blob.
+    pub body: String,
+    pub bullet_ids: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------

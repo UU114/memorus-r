@@ -14,6 +14,7 @@ pub mod review;
 pub mod search;
 pub mod status;
 pub mod sweep;
+pub mod topics;
 #[cfg(feature = "team")]
 pub mod team;
 
@@ -66,5 +67,6 @@ pub async fn dispatch(cmd: &Commands, _config: &MemorusConfig) -> anyhow::Result
         Commands::Consolidate { now } => consolidate::run(*now).await,
         Commands::Review { command } => review::run(command).await,
         Commands::Inbox { command } => inbox::run(command).await,
+        Commands::Topics { command } => topics::run(command).await,
     }
 }
