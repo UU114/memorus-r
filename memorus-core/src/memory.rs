@@ -72,6 +72,19 @@ pub struct SearchResult {
     /// is disabled or the bullet is `NotApplicable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trust_score: Option<f32>,
+    /// STORY-R103 — number of bullets that the active verification policy
+    /// dropped from this search call. Stamped onto every result of a single
+    /// `search()` invocation so callers can surface a "filtered N stale"
+    /// hint without an out-of-band telemetry channel. `0` for the `flag`
+    /// (default) and `demote` policies, and skip-serialised when zero so the
+    /// pre-R103 wire shape is preserved.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dropped_stale_count: u64,
+}
+
+#[inline]
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Result of an `update` operation.
@@ -151,12 +164,13 @@ impl AsyncMemory {
             None
         };
 
-        let engine = MemoryCrudEngine::new(
+        let engine = MemoryCrudEngine::with_verification(
             vector_store,
             embedder,
             llm,
             reranker,
             verifier,
+            config.ace.verification.clone(),
             #[cfg(feature = "history-sqlite")]
             history,
             config.memory.clone(),
@@ -183,12 +197,13 @@ impl AsyncMemory {
         verifier: Option<std::sync::Arc<dyn Verifier>>,
         #[cfg(feature = "history-sqlite")] history: Option<crate::history::HistoryManager>,
     ) -> Result<Self> {
-        let engine = MemoryCrudEngine::new(
+        let engine = MemoryCrudEngine::with_verification(
             vector_store,
             embedder,
             llm,
             reranker,
             verifier,
+            config.ace.verification.clone(),
             #[cfg(feature = "history-sqlite")]
             history,
             config.memory.clone(),
@@ -601,6 +616,7 @@ mod tests {
             metadata: HashMap::new(),
             verified_status: None,
             trust_score: None,
+            dropped_stale_count: 0,
         };
         let json = serde_json::to_string(&result).unwrap();
         let deserialized: SearchResult = serde_json::from_str(&json).unwrap();
@@ -610,6 +626,8 @@ mod tests {
         // verifier-off deployments keep the pre-R102 wire shape.
         assert!(!json.contains("verified_status"), "unexpected: {json}");
         assert!(!json.contains("trust_score"), "unexpected: {json}");
+        // STORY-R103: zero counter must also stay off the wire.
+        assert!(!json.contains("dropped_stale_count"), "unexpected: {json}");
     }
 
     #[test]
@@ -621,6 +639,7 @@ mod tests {
             metadata: HashMap::new(),
             verified_status: Some(VerifiedStatus::Stale),
             trust_score: Some(0.3),
+            dropped_stale_count: 0,
         };
         let json = serde_json::to_string(&result).unwrap();
         assert!(json.contains("\"verified_status\":\"stale\""), "{json}");

@@ -600,6 +600,7 @@ mod tests {
                 metadata: HashMap::new(),
                 verified_status: None,
                 trust_score: None,
+                dropped_stale_count: 0,
             };
             let dict = search_result_to_pydict(py, &result).unwrap();
 

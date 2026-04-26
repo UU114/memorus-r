@@ -9,10 +9,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::config::MemoryConfig;
+use crate::config::{MemoryConfig, VerificationConfig, VerificationPolicy};
 use crate::error::{MemoryError, Result};
 use crate::filter::{CompareOp, FilterExpression};
 use crate::memory::{AddResult, AddResultItem, MemoryEvent, SearchResult, UpdateResult};
+use crate::models::bullet::VerifiedStatus;
 use crate::models::{Anchor, BulletMetadata};
 use crate::traits::embedder::{Embedder, MemoryAction};
 use crate::traits::llm_provider::{LlmProvider, LlmResponse, Message};
@@ -61,6 +62,11 @@ pub struct MemoryCrudEngine {
     /// STORY-R102 — optional trust-layer verifier. When `None`, the search
     /// path skips verification entirely (zero-cost for verifier-off setups).
     verifier: Option<Arc<dyn Verifier>>,
+    /// STORY-R103 — verification policy + trust multipliers. Even when the
+    /// `verifier` slot is empty this stays populated with defaults so the
+    /// engine never has to branch on `Option`. The `policy` field drives
+    /// flag/demote/drop dispatch in `search()`.
+    verification: VerificationConfig,
     #[cfg(feature = "history-sqlite")]
     history: Option<HistoryManager>,
     config: MemoryConfig,
@@ -68,6 +74,10 @@ pub struct MemoryCrudEngine {
 
 impl MemoryCrudEngine {
     /// Create a new MemoryCrudEngine with injected dependencies.
+    ///
+    /// Verification config defaults to `VerificationConfig::default()` (policy
+    /// = `Flag`). For full control over the trust-layer policy, prefer
+    /// [`MemoryCrudEngine::with_verification`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         vector_store: Box<dyn VectorStore>,
@@ -78,12 +88,40 @@ impl MemoryCrudEngine {
         #[cfg(feature = "history-sqlite")] history: Option<HistoryManager>,
         config: MemoryConfig,
     ) -> Self {
+        Self::with_verification(
+            vector_store,
+            embedder,
+            llm,
+            reranker,
+            verifier,
+            VerificationConfig::default(),
+            #[cfg(feature = "history-sqlite")]
+            history,
+            config,
+        )
+    }
+
+    /// STORY-R103 — like [`new`](Self::new) but also accepts a full
+    /// [`VerificationConfig`] so callers can pick the trust policy and
+    /// multipliers explicitly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_verification(
+        vector_store: Box<dyn VectorStore>,
+        embedder: Option<Box<dyn Embedder>>,
+        llm: Option<Box<dyn LlmProvider>>,
+        reranker: Option<Box<dyn Reranker>>,
+        verifier: Option<Arc<dyn Verifier>>,
+        verification: VerificationConfig,
+        #[cfg(feature = "history-sqlite")] history: Option<HistoryManager>,
+        config: MemoryConfig,
+    ) -> Self {
         Self {
             vector_store,
             embedder,
             llm,
             reranker,
             verifier,
+            verification,
             #[cfg(feature = "history-sqlite")]
             history,
             config,
@@ -313,6 +351,18 @@ impl MemoryCrudEngine {
                 }
             }
 
+            // STORY-R103 — apply the verification policy to the over-fetched
+            // candidate list. Policy is read once per call so multi-branch
+            // logic stays out of the inner loops. Verifier-off paths skip
+            // dispatch entirely and remain byte-identical to R102 / pre-R103.
+            // The Drop branch shrinks both `raw_results` (in place) and the
+            // returned `outcomes` vector together so they stay aligned.
+            let (outcomes, dropped_stale_count) = if verifier_active {
+                self.apply_verification_policy(&mut raw_results, outcomes)
+            } else {
+                (outcomes, 0u64)
+            };
+
             if rerank_active {
                 // Transform retrieval hits → Document → reranker → SearchResult.
                 // Cache (outcome, original_index) aside so we can stamp the
@@ -365,6 +415,7 @@ impl MemoryCrudEngine {
                         metadata: rd.document.metadata,
                         verified_status,
                         trust_score,
+                        dropped_stale_count,
                     });
                 }
                 return Ok(results);
@@ -397,6 +448,7 @@ impl MemoryCrudEngine {
                     metadata: vsr.payload,
                     verified_status,
                     trust_score,
+                    dropped_stale_count,
                 });
             }
             Ok(results)
@@ -421,6 +473,7 @@ impl MemoryCrudEngine {
                         metadata: r.payload,
                         verified_status: None,
                         trust_score: None,
+                        dropped_stale_count: 0,
                     }
                 })
                 .collect();
@@ -487,6 +540,69 @@ impl MemoryCrudEngine {
             }
         }
         result
+    }
+
+    /// STORY-R103 — apply the configured [`VerificationPolicy`] to the
+    /// over-fetched candidate list. Mutates `raw_results` (and shrinks both
+    /// vectors for the `Drop` policy) in place; returns the (possibly
+    /// shrunken) outcomes vector and the count of bullets dropped.
+    ///
+    /// Branch behaviour:
+    /// * `Flag`   — no-op; preserves R102 byte shape.
+    /// * `Demote` — multiply `vsr.score` by `stale_trust_score` for `Stale`
+    ///   bullets and by `unverifiable_trust_score` for `Unverifiable` ones.
+    ///   Applied **before** rerank so reranker-blind paths and rerankers
+    ///   that ignore the trust-score metadata still see the demoted score.
+    /// * `Drop`   — filter out bullets whose status is `Stale`. `Unverifiable`
+    ///   and `NotApplicable` are always preserved (the conservative choice
+    ///   spelled out in STORY-R103 §AC).
+    fn apply_verification_policy(
+        &self,
+        raw_results: &mut Vec<crate::traits::vector_store::VectorSearchResult>,
+        outcomes: Vec<Option<VerificationOutcome>>,
+    ) -> (Vec<Option<VerificationOutcome>>, u64) {
+        match self.verification.policy {
+            VerificationPolicy::Flag => (outcomes, 0),
+            VerificationPolicy::Demote => {
+                let stale_mul = self.verification.stale_trust_score as f64;
+                let unverifiable_mul = self.verification.unverifiable_trust_score as f64;
+                for (vsr, slot) in raw_results.iter_mut().zip(outcomes.iter()) {
+                    let Some(outcome) = slot else { continue };
+                    let mul = match outcome.verified_status {
+                        VerifiedStatus::Stale => stale_mul,
+                        VerifiedStatus::Unverifiable => unverifiable_mul,
+                        // Verified (mul = 1.0) and NotApplicable (untouched)
+                        // skip the multiply to avoid pointless float work.
+                        _ => continue,
+                    };
+                    vsr.score *= mul;
+                }
+                (outcomes, 0)
+            }
+            VerificationPolicy::Drop => {
+                // Single-pass filter that keeps the two vectors aligned and
+                // counts dropped Stale rows. We cannot mutate `raw_results`
+                // mid-iteration with a parallel iterator, so collect into
+                // fresh vectors and swap them back in place.
+                let mut kept_results = Vec::with_capacity(raw_results.len());
+                let mut kept_outcomes = Vec::with_capacity(outcomes.len());
+                let mut dropped = 0u64;
+                for (vsr, slot) in raw_results.drain(..).zip(outcomes.into_iter()) {
+                    let is_stale = matches!(
+                        slot.as_ref().map(|o| o.verified_status),
+                        Some(VerifiedStatus::Stale)
+                    );
+                    if is_stale {
+                        dropped += 1;
+                        continue;
+                    }
+                    kept_results.push(vsr);
+                    kept_outcomes.push(slot);
+                }
+                *raw_results = kept_results;
+                (kept_outcomes, dropped)
+            }
+        }
     }
 
     /// MVP write-back for `verified_at` / `verified_status` / `trust_score`.
@@ -1391,6 +1507,18 @@ mod tests {
     /// rehydrated `BulletMetadata` has `anchors.len() > 0` and MockVerifier
     /// returns the per-id override instead of NotApplicable.
     async fn add_anchored_bullet(engine: &MemoryCrudEngine, content: &str) -> String {
+        let (store_id, _bullet_id) = add_anchored_bullet_with_uuid(engine, content).await;
+        store_id
+    }
+
+    /// STORY-R103 — variant of [`add_anchored_bullet`] that returns BOTH the
+    /// vector-store id (used for store-side bookkeeping) and the bullet's
+    /// UUID (the key the [`MockVerifier`] uses for per-id outcomes, since it
+    /// resolves status off `BulletMetadata::id.to_string()`).
+    async fn add_anchored_bullet_with_uuid(
+        engine: &MemoryCrudEngine,
+        content: &str,
+    ) -> (String, String) {
         use crate::models::Anchor;
 
         let anchor = Anchor::new(
@@ -1404,6 +1532,7 @@ mod tests {
 
         let mut bullet = BulletMetadata::new(content.to_string());
         bullet.anchors.push(anchor);
+        let bullet_uuid = bullet.id.to_string();
         let embedding = engine
             .embedder
             .as_ref()
@@ -1417,7 +1546,7 @@ mod tests {
             .insert(col, &[embedding], &[payload])
             .await
             .unwrap();
-        ids.into_iter().next().unwrap()
+        (ids.into_iter().next().unwrap(), bullet_uuid)
     }
 
     #[tokio::test]
@@ -1595,6 +1724,249 @@ mod tests {
         for r in &results {
             assert_eq!(r.verified_status, Some(VerifiedStatus::NotApplicable));
             assert!(r.trust_score.is_none());
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // STORY-R103 — flag / demote / drop policy dispatch tests
+    // -----------------------------------------------------------------------
+
+    /// Build an engine wired with `verifier` AND a custom `verification`
+    /// config (so the policy branch can be picked per test). Returns the
+    /// engine; the caller keeps the `Arc<MockVerifier>` separately so it can
+    /// pin per-id outcomes after inserting bullets.
+    fn make_engine_with_policy(
+        verifier: Arc<dyn Verifier>,
+        verification: VerificationConfig,
+    ) -> MemoryCrudEngine {
+        let vector_store = Box::new(MockVectorStore::new());
+        let embedder: Option<Box<dyn Embedder>> = Some(Box::new(MockEmbedder::new(64)));
+        MemoryCrudEngine::with_verification(
+            vector_store,
+            embedder,
+            None,
+            None,
+            Some(verifier),
+            verification,
+            #[cfg(feature = "history-sqlite")]
+            None,
+            MemoryConfig::default(),
+        )
+    }
+
+    /// Seed the canonical R103 fixture: 6 anchored bullets — 2 verified, 2
+    /// stale, 2 unverifiable (anchored bullets cannot return NotApplicable,
+    /// so we use Unverifiable as the third class — matches the MockVerifier
+    /// trust-score table). Returns the bullet UUIDs in insertion order:
+    /// `[v1, v2, s1, s2, u1, u2]` for downstream introspection.
+    async fn seed_r103_fixture(
+        engine: &MemoryCrudEngine,
+        verifier: &MockVerifier,
+    ) -> [String; 6] {
+        let (_, v1) = add_anchored_bullet_with_uuid(engine, "verified one").await;
+        let (_, v2) = add_anchored_bullet_with_uuid(engine, "verified two").await;
+        let (_, s1) = add_anchored_bullet_with_uuid(engine, "stale one").await;
+        let (_, s2) = add_anchored_bullet_with_uuid(engine, "stale two").await;
+        let (_, u1) = add_anchored_bullet_with_uuid(engine, "unverifiable one").await;
+        let (_, u2) = add_anchored_bullet_with_uuid(engine, "unverifiable two").await;
+        verifier.pin_outcome(&v1, VerifiedStatus::Verified);
+        verifier.pin_outcome(&v2, VerifiedStatus::Verified);
+        verifier.pin_outcome(&s1, VerifiedStatus::Stale);
+        verifier.pin_outcome(&s2, VerifiedStatus::Stale);
+        verifier.pin_outcome(&u1, VerifiedStatus::Unverifiable);
+        verifier.pin_outcome(&u2, VerifiedStatus::Unverifiable);
+        [v1, v2, s1, s2, u1, u2]
+    }
+
+    use crate::traits::verifier::MockVerifier;
+
+    #[tokio::test]
+    async fn test_policy_flag_preserves_r102_behaviour() {
+        // Flag is the default — every candidate must be returned, scores
+        // unchanged from the vector-store baseline (MockVectorStore = 1.0),
+        // and dropped_stale_count must stay 0.
+        let mock = Arc::new(MockVerifier::new().with_default(VerifiedStatus::Verified));
+        let verifier_dyn: Arc<dyn Verifier> = mock.clone();
+        let cfg = VerificationConfig {
+            policy: VerificationPolicy::Flag,
+            ..Default::default()
+        };
+        let engine = make_engine_with_policy(verifier_dyn, cfg);
+        let _ids = seed_r103_fixture(&engine, &mock).await;
+
+        let results = engine.search("anything", Some(10), None, None, None).await.unwrap();
+        assert_eq!(results.len(), 6, "flag policy keeps every candidate");
+        for r in &results {
+            assert_eq!(r.dropped_stale_count, 0);
+            // MockVectorStore returns score=1.0 for every hit; flag must not
+            // touch it.
+            assert!((r.score - 1.0).abs() < f64::EPSILON, "flag score mutated: {}", r.score);
+        }
+        // Spot-check that the verifier still tagged statuses (R102 contract).
+        let stale_count = results.iter().filter(|r| r.verified_status == Some(VerifiedStatus::Stale)).count();
+        assert_eq!(stale_count, 2);
+    }
+
+    #[tokio::test]
+    async fn test_policy_demote_multiplies_stale_and_unverifiable_scores() {
+        // Demote must multiply Stale → ×0.3 and Unverifiable → ×0.7,
+        // leaving Verified untouched. All 6 results returned.
+        let mock = Arc::new(MockVerifier::new().with_default(VerifiedStatus::Verified));
+        let verifier_dyn: Arc<dyn Verifier> = mock.clone();
+        let cfg = VerificationConfig {
+            policy: VerificationPolicy::Demote,
+            ..Default::default()
+        };
+        let engine = make_engine_with_policy(verifier_dyn, cfg);
+        let _ids = seed_r103_fixture(&engine, &mock).await;
+
+        let results = engine.search("anything", Some(10), None, None, None).await.unwrap();
+        assert_eq!(results.len(), 6, "demote keeps every candidate");
+        for r in &results {
+            assert_eq!(r.dropped_stale_count, 0);
+            // MockVectorStore baseline is 1.0; clamp(0,1) on the search path
+            // means a verified score of 1.0 stays 1.0.
+            match r.verified_status {
+                Some(VerifiedStatus::Verified) => {
+                    assert!((r.score - 1.0).abs() < 1e-9, "verified score mutated: {}", r.score);
+                }
+                Some(VerifiedStatus::Stale) => {
+                    assert!((r.score - 0.3).abs() < 1e-6, "stale demote: {}", r.score);
+                }
+                Some(VerifiedStatus::Unverifiable) => {
+                    assert!((r.score - 0.7).abs() < 1e-6, "unverifiable demote: {}", r.score);
+                }
+                other => panic!("unexpected status under demote: {:?}", other),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_policy_drop_removes_only_stale() {
+        // Drop must filter out exactly the 2 Stale entries, leaving the 2
+        // Verified + 2 Unverifiable = 4 results. dropped_stale_count = 2 on
+        // every surviving result.
+        let mock = Arc::new(MockVerifier::new().with_default(VerifiedStatus::Verified));
+        let verifier_dyn: Arc<dyn Verifier> = mock.clone();
+        let cfg = VerificationConfig {
+            policy: VerificationPolicy::Drop,
+            ..Default::default()
+        };
+        let engine = make_engine_with_policy(verifier_dyn, cfg);
+        let _ids = seed_r103_fixture(&engine, &mock).await;
+
+        let results = engine.search("anything", Some(10), None, None, None).await.unwrap();
+        assert_eq!(results.len(), 4, "drop removes both stale entries");
+        // No Stale in the surviving set.
+        assert!(
+            results.iter().all(|r| r.verified_status != Some(VerifiedStatus::Stale)),
+            "drop must remove every Stale: {:?}",
+            results.iter().map(|r| r.verified_status).collect::<Vec<_>>()
+        );
+        // Unverifiable stays (the conservative AC); count = 2.
+        let unverifiable = results
+            .iter()
+            .filter(|r| r.verified_status == Some(VerifiedStatus::Unverifiable))
+            .count();
+        assert_eq!(unverifiable, 2, "drop must keep Unverifiable");
+        // Telemetry: every result carries the per-call drop count.
+        for r in &results {
+            assert_eq!(r.dropped_stale_count, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_policy_drop_keeps_not_applicable() {
+        // The Drop branch must NOT remove NotApplicable bullets either.
+        // Build a fixture with one anchored Stale + one anchorless (→
+        // NotApplicable). Stale should be dropped, NotApplicable kept.
+        let mock = Arc::new(MockVerifier::new().with_default(VerifiedStatus::Verified));
+        let verifier_dyn: Arc<dyn Verifier> = mock.clone();
+        let cfg = VerificationConfig {
+            policy: VerificationPolicy::Drop,
+            ..Default::default()
+        };
+        let engine = make_engine_with_policy(verifier_dyn, cfg);
+
+        let (_store_id, stale_uuid) =
+            add_anchored_bullet_with_uuid(&engine, "stale anchored").await;
+        mock.pin_outcome(&stale_uuid, VerifiedStatus::Stale);
+        engine
+            .add("anchorless plain", None, None, None, None, false)
+            .await
+            .unwrap();
+
+        let results = engine.search("anything", Some(10), None, None, None).await.unwrap();
+        // 2 inserted, 1 stale dropped → 1 survivor (the NotApplicable one).
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].verified_status, Some(VerifiedStatus::NotApplicable));
+        assert_eq!(results[0].dropped_stale_count, 1);
+    }
+
+    #[tokio::test]
+    async fn test_policy_demote_respects_custom_multipliers() {
+        // Custom multipliers must flow through unchanged.
+        let mock = Arc::new(MockVerifier::new().with_default(VerifiedStatus::Verified));
+        let verifier_dyn: Arc<dyn Verifier> = mock.clone();
+        let cfg = VerificationConfig {
+            policy: VerificationPolicy::Demote,
+            stale_trust_score: 0.1,
+            unverifiable_trust_score: 0.9,
+            ..Default::default()
+        };
+        let engine = make_engine_with_policy(verifier_dyn, cfg);
+        let (_, s) = add_anchored_bullet_with_uuid(&engine, "stale custom").await;
+        let (_, u) = add_anchored_bullet_with_uuid(&engine, "unverifiable custom").await;
+        mock.pin_outcome(&s, VerifiedStatus::Stale);
+        mock.pin_outcome(&u, VerifiedStatus::Unverifiable);
+
+        let results = engine.search("anything", Some(10), None, None, None).await.unwrap();
+        assert_eq!(results.len(), 2);
+        for r in &results {
+            match r.verified_status {
+                Some(VerifiedStatus::Stale) => {
+                    assert!((r.score - 0.1).abs() < 1e-6, "custom stale: {}", r.score);
+                }
+                Some(VerifiedStatus::Unverifiable) => {
+                    assert!((r.score - 0.9).abs() < 1e-6, "custom unverifiable: {}", r.score);
+                }
+                other => panic!("unexpected status: {:?}", other),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_policy_dispatch_skipped_when_verifier_off() {
+        // No verifier → policy dispatch is a no-op even when policy=Drop is
+        // set. Every bullet stays, dropped_stale_count is 0, the trust fields
+        // remain None — verifier-off byte shape is preserved.
+        let cfg = VerificationConfig {
+            policy: VerificationPolicy::Drop,
+            ..Default::default()
+        };
+        let vector_store = Box::new(MockVectorStore::new());
+        let embedder: Option<Box<dyn Embedder>> = Some(Box::new(MockEmbedder::new(64)));
+        let engine = MemoryCrudEngine::with_verification(
+            vector_store,
+            embedder,
+            None,
+            None,
+            None, // no verifier
+            cfg,
+            #[cfg(feature = "history-sqlite")]
+            None,
+            MemoryConfig::default(),
+        );
+
+        let _ = add_anchored_bullet(&engine, "alpha").await;
+        let _ = add_anchored_bullet(&engine, "beta").await;
+
+        let results = engine.search("alpha", Some(10), None, None, None).await.unwrap();
+        assert_eq!(results.len(), 2, "verifier-off path ignores policy");
+        for r in &results {
+            assert!(r.verified_status.is_none());
+            assert!(r.trust_score.is_none());
+            assert_eq!(r.dropped_stale_count, 0);
         }
     }
 

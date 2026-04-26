@@ -98,6 +98,16 @@ impl MockVerifier {
         self
     }
 
+    /// STORY-R103 — like [`with_outcome`](Self::with_outcome) but takes
+    /// `&self`, letting tests register per-id outcomes after construction
+    /// (e.g., after inserting bullets and discovering their generated ids).
+    pub fn pin_outcome(&self, bullet_id: &str, status: VerifiedStatus) {
+        self.overrides
+            .lock()
+            .expect("mock overrides poisoned")
+            .insert(bullet_id.to_string(), status);
+    }
+
     fn resolve_status(&self, bullet: &BulletMetadata) -> VerifiedStatus {
         if bullet.anchors.is_empty() {
             return VerifiedStatus::NotApplicable;

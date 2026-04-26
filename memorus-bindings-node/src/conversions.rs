@@ -479,6 +479,7 @@ mod tests {
             metadata: HashMap::new(),
             verified_status: None,
             trust_score: None,
+            dropped_stale_count: 0,
         };
         let js = search_result_to_js(&result);
         assert_eq!(js["id"], "s-1");
@@ -635,6 +636,7 @@ mod tests {
             metadata,
             verified_status: None,
             trust_score: None,
+            dropped_stale_count: 0,
         };
         let js = search_result_to_js(&result);
         assert_eq!(js["metadata"]["source"], "test");
@@ -651,6 +653,7 @@ mod tests {
             metadata: HashMap::new(),
             verified_status: Some(VerifiedStatus::Stale),
             trust_score: Some(0.3),
+            dropped_stale_count: 0,
         };
         let js = search_result_to_js(&result);
         assert_eq!(js["verifiedStatus"], "stale");
