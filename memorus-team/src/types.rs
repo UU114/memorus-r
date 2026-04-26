@@ -1,6 +1,7 @@
 //! Team-level bullet data model and governance enums.
 
-use memorus_core::models::bullet::BulletMetadata;
+use chrono::{DateTime, Utc};
+use memorus_core::models::bullet::{BulletMetadata, VerifiedStatus};
 use serde::{Deserialize, Serialize};
 
 // --- Enums ---
@@ -57,16 +58,31 @@ pub struct TeamBullet {
     pub origin_id: Option<String>,
     #[serde(default)]
     pub context_summary: Option<String>,
+
+    // STORY-R104: display-only mirror of the most recent local verification
+    // result. Governance never reads these fields. Both default to None;
+    // when None the team CLI renders them as "-".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_status: Option<VerifiedStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_verified_at: Option<DateTime<Utc>>,
 }
 
 impl TeamBullet {
     /// Create a TeamBullet from an existing BulletMetadata.
+    ///
+    /// STORY-R104: the local bullet's `verified_status` / `verified_at` are
+    /// mirrored into `last_verified_status` / `last_verified_at` so the team
+    /// view can show the latest verification result without re-running the
+    /// Verifier. Governance still ignores these fields entirely.
     pub fn from_bullet(
         bullet: BulletMetadata,
         author_id: String,
         enforcement: Enforcement,
         governance_tier: GovernanceTier,
     ) -> Self {
+        let last_verified_status = bullet.verified_status;
+        let last_verified_at = bullet.verified_at;
         Self {
             base: bullet,
             author_id,
@@ -77,6 +93,8 @@ impl TeamBullet {
             governance_tier,
             origin_id: None,
             context_summary: None,
+            last_verified_status,
+            last_verified_at,
         }
     }
 
@@ -137,6 +155,9 @@ mod tests {
         assert_eq!(tb.governance_tier, GovernanceTier::L2Review);
         assert!(tb.origin_id.is_none());
         assert!(tb.context_summary.is_none());
+        // STORY-R104: defaults are None (base bullet has no verification info).
+        assert!(tb.last_verified_status.is_none());
+        assert!(tb.last_verified_at.is_none());
     }
 
     #[test]
@@ -330,5 +351,67 @@ mod tests {
 
         tb.downvote();
         assert_eq!(tb.downvotes, 1);
+    }
+
+    // -- STORY-R104: last_verified_status / last_verified_at -----------------
+
+    #[test]
+    fn test_from_bullet_mirrors_verified_fields() {
+        use chrono::TimeZone;
+        let mut base = make_base_bullet();
+        base.verified_status = Some(VerifiedStatus::Stale);
+        base.verified_at = Some(Utc.with_ymd_and_hms(2026, 4, 24, 12, 0, 0).unwrap());
+
+        let tb = TeamBullet::from_bullet(
+            base,
+            "alice".to_string(),
+            Enforcement::Suggested,
+            GovernanceTier::L1Auto,
+        );
+
+        assert_eq!(tb.last_verified_status, Some(VerifiedStatus::Stale));
+        assert_eq!(
+            tb.last_verified_at,
+            Some(Utc.with_ymd_and_hms(2026, 4, 24, 12, 0, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn test_last_verified_round_trip_json_uses_snake_case() {
+        use chrono::TimeZone;
+        let mut tb = TeamBullet::from_bullet(
+            make_base_bullet(),
+            "alice".to_string(),
+            Enforcement::Suggested,
+            GovernanceTier::L1Auto,
+        );
+        tb.last_verified_status = Some(VerifiedStatus::Verified);
+        tb.last_verified_at =
+            Some(Utc.with_ymd_and_hms(2026, 4, 24, 12, 0, 0).unwrap());
+
+        let json = serde_json::to_string(&tb).expect("serialize");
+        // Cross-language wire form parity with Python TeamBullet.
+        assert!(json.contains("\"last_verified_status\":\"verified\""), "json={json}");
+        assert!(json.contains("\"last_verified_at\":"), "json={json}");
+
+        let restored: TeamBullet = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(restored.last_verified_status, Some(VerifiedStatus::Verified));
+        assert_eq!(restored.last_verified_at, tb.last_verified_at);
+    }
+
+    #[test]
+    fn test_last_verified_omitted_when_none() {
+        let tb = TeamBullet::from_bullet(
+            make_base_bullet(),
+            "alice".to_string(),
+            Enforcement::Suggested,
+            GovernanceTier::L1Auto,
+        );
+        assert!(tb.last_verified_status.is_none());
+        assert!(tb.last_verified_at.is_none());
+
+        let json = serde_json::to_string(&tb).expect("serialize");
+        assert!(!json.contains("last_verified_status"), "json={json}");
+        assert!(!json.contains("last_verified_at"), "json={json}");
     }
 }

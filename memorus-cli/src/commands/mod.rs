@@ -62,6 +62,7 @@ pub async fn dispatch(cmd: &Commands, _config: &MemorusConfig) -> anyhow::Result
             TeamCommand::Export { scope, out } => {
                 team::run_export(scope.as_deref(), out.as_deref()).await
             }
+            TeamCommand::List { json, limit } => team::run_list(*json, *limit).await,
         },
         Commands::Purpose { command } => purpose::run(command).await,
         Commands::Consolidate { now } => consolidate::run(*now).await,

@@ -302,7 +302,7 @@ impl<'a, A: MemoryAdapter> ConsolidateExecutor<'a, A> {
             "a_content": conflict.candidate_content,
             "b_content": conflict.existing_content,
             "similarity": conflict.similarity,
-            "conflict_type": format!("{:?}", conflict.conflict_type).to_lowercase(),
+            "conflict_type": conflict.conflict_type.as_wire_str(),
             "reason": conflict.reason,
             "confidence": confidence,
             "enqueued_at": Utc::now().to_rfc3339(),
@@ -383,6 +383,9 @@ pub fn conflict_confidence(c: &super::conflict::ConflictInfo) -> f64 {
         ConflictType::Negation => 1.0,
         ConflictType::Contradiction => 0.95,
         ConflictType::ValueDifference => 0.9,
+        // STORY-R104: anchor_mismatch is a strong drift signal (one side
+        // explicitly Stale, the other Verified). Score on par with negation.
+        ConflictType::AnchorMismatch => 1.0,
     };
     (base * weight * 1_000_000.0).round() / 1_000_000.0
 }

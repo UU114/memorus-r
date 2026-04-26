@@ -250,6 +250,110 @@ pub async fn run_export(scope: Option<&str>, out: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// One row of the `team list` output.
+#[cfg(feature = "team")]
+#[derive(Serialize)]
+struct TeamListRow {
+    id: String,
+    title: String,
+    status: String,
+    verified: String,
+}
+
+/// List team bullets from `.ace/playbook.jsonl` with status + verified column.
+///
+/// STORY-R104: surfaces the most recent local `verified_status` so admins can
+/// spot stale knowledge at a glance. Bullets without a verification result
+/// render the column as `"-"`.
+#[cfg(feature = "team")]
+pub async fn run_list(json: bool, limit: usize) -> Result<()> {
+    run_list_at(&PathBuf::from(".ace").join("playbook.jsonl"), json, limit).await
+}
+
+/// Test-friendly variant of [`run_list`] that takes the playbook path
+/// explicitly. Production callers go through [`run_list`].
+#[cfg(feature = "team")]
+pub async fn run_list_at(playbook_path: &Path, json: bool, limit: usize) -> Result<()> {
+    use memorus_team::git_fallback::GitFallbackStorage;
+
+    let storage = GitFallbackStorage::new(playbook_path)
+        .map_err(|e| anyhow::anyhow!("failed to open playbook {}: {e}", playbook_path.display()))?;
+
+    let bullets = storage.bullets();
+    let take = bullets.len().min(limit);
+
+    let rows: Vec<TeamListRow> = bullets[..take]
+        .iter()
+        .map(|b| {
+            // Pull `last_verified_status` if the on-disk JSON carries it
+            // (TeamBullet writes the field when present); otherwise fall back
+            // to the bullet's own `verified_status`. Either way we surface
+            // the freshest verification signal we have.
+            let value = serde_json::to_value(b).unwrap_or(serde_json::Value::Null);
+            let verified = value
+                .get("last_verified_status")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    value
+                        .get("verified_status")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| "-".to_string());
+
+            // Status string: prefer the team `status` field if present,
+            // otherwise fall back to the snake_case section name.
+            let status = value
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| {
+                    serde_json::to_string(&b.section)
+                        .ok()
+                        .map(|s| s.trim_matches('"').to_string())
+                        .unwrap_or_else(|| "general".to_string())
+                });
+
+            let title = b.content.chars().take(60).collect::<String>();
+
+            TeamListRow {
+                id: b.id.to_string(),
+                title,
+                status,
+                verified,
+            }
+        })
+        .collect();
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({ "bullets": rows }))?
+        );
+        return Ok(());
+    }
+
+    if rows.is_empty() {
+        println!("No team bullets cached.");
+        return Ok(());
+    }
+
+    println!(
+        "{:<36}  {:<60}  {:<10}  {:<10}",
+        "ID", "Title", "Status", "Verified"
+    );
+    println!("{}", "-".repeat(124));
+    for r in &rows {
+        println!(
+            "{:<36}  {:<60}  {:<10}  {:<10}",
+            r.id, r.title, r.status, r.verified
+        );
+    }
+
+    Ok(())
+}
+
 /// Nominate a bullet to team.
 #[cfg(feature = "team")]
 pub async fn run_nominate(
@@ -300,4 +404,49 @@ pub async fn run_nominate(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "team"))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[tokio::test]
+    async fn test_run_list_missing_playbook_is_ok() {
+        // Missing file -> empty playbook -> "No team bullets cached.".
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("playbook.jsonl");
+        // Plain output
+        run_list_at(&path, false, 50).await.unwrap();
+        // JSON output
+        run_list_at(&path, true, 50).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_run_list_renders_verified_column() {
+        use chrono::TimeZone;
+        use memorus_core::models::{BulletMetadata, VerifiedStatus};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("playbook.jsonl");
+        let mut f = std::fs::File::create(&path).unwrap();
+
+        let mut a = BulletMetadata::new("fn verify_token uses Claims".to_string());
+        a.verified_status = Some(VerifiedStatus::Verified);
+        a.verified_at = Some(chrono::Utc.with_ymd_and_hms(2026, 4, 24, 12, 0, 0).unwrap());
+
+        let mut b = BulletMetadata::new("fn verify_token uses TokenError".to_string());
+        b.verified_status = Some(VerifiedStatus::Stale);
+
+        let c = BulletMetadata::new("no verify info".to_string());
+
+        for bullet in [&a, &b, &c] {
+            writeln!(f, "{}", serde_json::to_string(bullet).unwrap()).unwrap();
+        }
+        drop(f);
+
+        // Both modes must succeed.
+        run_list_at(&path, false, 50).await.unwrap();
+        run_list_at(&path, true, 50).await.unwrap();
+    }
 }

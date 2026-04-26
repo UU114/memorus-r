@@ -357,16 +357,29 @@ impl Curator {
                 }
 
                 // Conflict detection
-                if self.config.conflict_detection
-                    && sim >= self.config.conflict_similarity_min
-                    && sim < self.config.conflict_similarity_max
-                {
-                    let conflicts = conflict::detect_bullet_conflicts(
-                        &slice[i],
-                        &slice[j],
-                        sim,
-                    );
-                    result.conflicts.extend(conflicts);
+                if self.config.conflict_detection {
+                    // STORY-R104: anchor-mismatch fires regardless of text
+                    // similarity — gated only by shared anchor region +
+                    // verified/stale split. Run it unconditionally.
+                    if conflict::detect_anchor_mismatch(&slice[i], &slice[j]) {
+                        result.conflicts.push(conflict::ConflictInfo {
+                            candidate_content: slice[i].content.clone(),
+                            existing_id: slice[j].id,
+                            existing_content: slice[j].content.clone(),
+                            similarity: sim,
+                            conflict_type: conflict::ConflictType::AnchorMismatch,
+                            reason: "anchor_mismatch".to_string(),
+                        });
+                    } else if sim >= self.config.conflict_similarity_min
+                        && sim < self.config.conflict_similarity_max
+                    {
+                        let conflicts = conflict::detect_bullet_conflicts(
+                            &slice[i],
+                            &slice[j],
+                            sim,
+                        );
+                        result.conflicts.extend(conflicts);
+                    }
                 }
             }
 

@@ -200,6 +200,15 @@ pub enum TeamCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// List team bullets with status + last-verified column (STORY-R104)
+    List {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+        /// Max rows to show
+        #[arg(long, default_value = "50")]
+        limit: usize,
+    },
 }
 
 fn init_logging(verbose: bool, quiet: bool) {
@@ -648,6 +657,40 @@ mod tests {
                     assert_eq!(out.as_deref(), Some(std::path::Path::new("/tmp/ace")));
                 }
                 _ => panic!("Expected Export"),
+            },
+            _ => panic!("Expected Team command"),
+        }
+    }
+
+    #[cfg(feature = "team")]
+    #[test]
+    fn test_cli_team_list_defaults() {
+        let cli = Cli::parse_from(["memorus-r", "team", "list"]);
+        match &cli.command {
+            Commands::Team { command } => match command {
+                TeamCommand::List { json, limit } => {
+                    assert!(!*json);
+                    assert_eq!(*limit, 50);
+                }
+                _ => panic!("Expected List"),
+            },
+            _ => panic!("Expected Team command"),
+        }
+    }
+
+    #[cfg(feature = "team")]
+    #[test]
+    fn test_cli_team_list_json_and_limit() {
+        let cli = Cli::parse_from([
+            "memorus-r", "team", "list", "--json", "--limit", "10",
+        ]);
+        match &cli.command {
+            Commands::Team { command } => match command {
+                TeamCommand::List { json, limit } => {
+                    assert!(*json);
+                    assert_eq!(*limit, 10);
+                }
+                _ => panic!("Expected List"),
             },
             _ => panic!("Expected Team command"),
         }
