@@ -250,6 +250,27 @@ impl AsyncMemory {
             .await
     }
 
+    /// Ingest content with caller-provided anchors (STORY-R100). Used by the
+    /// ingest pipeline to attach distiller-extracted anchors at write time;
+    /// the verify CLI tests also drive this path to seed the store.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn add_with_anchors(
+        &self,
+        content: &str,
+        user_id: Option<&str>,
+        agent_id: Option<&str>,
+        run_id: Option<&str>,
+        metadata: Option<HashMap<String, Value>>,
+        infer: bool,
+        anchors: Vec<crate::models::Anchor>,
+    ) -> Result<AddResult> {
+        self.engine
+            .add_with_anchors(
+                content, user_id, agent_id, run_id, metadata, infer, anchors,
+            )
+            .await
+    }
+
     /// Semantic search across stored memories.
     ///
     /// When a reranker is configured, it post-processes retrieval results
@@ -288,6 +309,23 @@ impl AsyncMemory {
     /// Update the textual content of a memory.
     pub async fn update(&self, id: &str, content: &str) -> Result<UpdateResult> {
         self.engine.update(id, content).await
+    }
+
+    /// Persist a verification outcome (and optionally rehydrated anchors)
+    /// onto an existing bullet without rewriting its content. STORY-R105.
+    ///
+    /// Returns `false` when the bullet is not found in the store; callers
+    /// treat that as "skip" rather than as an error so the verify CLI can
+    /// continue to the next bullet.
+    pub async fn apply_verification_patch(
+        &self,
+        id: &str,
+        outcome: &crate::traits::verifier::VerificationOutcome,
+        anchors: Option<&[crate::models::Anchor]>,
+    ) -> Result<bool> {
+        self.engine
+            .apply_verification_patch(id, outcome, anchors)
+            .await
     }
 
     /// Delete a single memory by id.

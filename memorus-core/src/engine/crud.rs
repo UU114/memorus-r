@@ -763,6 +763,68 @@ impl MemoryCrudEngine {
     }
 
     // -----------------------------------------------------------------------
+    // 5b. STORY-R105 — verification + anchor patch
+    // -----------------------------------------------------------------------
+
+    /// Persist a [`VerificationOutcome`] (and optionally a fresh anchor list)
+    /// onto the bullet identified by `id`. Used by the `verify` CLI to write
+    /// `verified_status` / `verified_at` / `trust_score` (and rehydrated
+    /// anchors) back to the vector store without touching content.
+    ///
+    /// Returns `false` when the bullet is missing; the caller treats that as
+    /// "skip" rather than as an error so the batch never aborts.
+    pub async fn apply_verification_patch(
+        &self,
+        id: &str,
+        outcome: &VerificationOutcome,
+        anchors: Option<&[Anchor]>,
+    ) -> Result<bool> {
+        self.ensure_collection().await?;
+        let col = self.collection_name();
+
+        // Resolve the storage record id. Callers normally hand us the bullet
+        // UUID (returned by ``BulletMetadata.id`` after a get_all round-trip),
+        // which is *not* the same as the vector store's internal record id
+        // returned by ``insert``. We accept either: try the direct lookup
+        // first, then fall back to a list-and-match by payload "id".
+        let record = self.vector_store.get(col, id).await?;
+        let (record_id, existing) = match record {
+            Some(r) => (id.to_string(), r),
+            None => {
+                let all = self.vector_store.list(col, None, None).await?;
+                match all.into_iter().find(|r| {
+                    r.payload
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|payload_id| payload_id == id)
+                }) {
+                    Some(r) => (r.id.clone(), r),
+                    None => return Ok(false),
+                }
+            }
+        };
+
+        let mut payload = existing.payload.clone();
+        // Always merge the outcome (verified_status / verified_at / trust_score).
+        merge_outcome_into_payload(&mut payload, outcome);
+
+        // Optionally re-write anchors when caller supplied them.
+        if let Some(new_anchors) = anchors {
+            if let Ok(v) = serde_json::to_value(new_anchors) {
+                payload.insert("anchors".to_string(), v);
+            }
+        }
+
+        // Re-write payload only — content / embedding stay untouched, so we
+        // pass `None` for the vector argument.
+        self.vector_store
+            .update(col, &record_id, None, Some(&payload))
+            .await?;
+
+        Ok(true)
+    }
+
+    // -----------------------------------------------------------------------
     // 6. delete
     // -----------------------------------------------------------------------
 
@@ -1133,6 +1195,26 @@ pub fn bullet_to_payload(bullet: &BulletMetadata) -> Payload {
         serde_json::to_value(&bullet.anchors).unwrap_or(Value::Array(Vec::new())),
     );
 
+    // STORY-R105 — also persist verification state on initial write so the
+    // verify CLI's read-modify-write round-trip is complete. ``None`` values
+    // are skipped to keep the payload minimal for fresh, never-verified rows.
+    if let Some(status) = bullet.verified_status {
+        if let Ok(v) = serde_json::to_value(status) {
+            payload.insert("verified_status".to_string(), v);
+        }
+    }
+    if let Some(ts) = bullet.verified_at {
+        payload.insert(
+            "verified_at".to_string(),
+            Value::String(ts.to_rfc3339()),
+        );
+    }
+    if let Some(score) = bullet.trust_score {
+        if let Some(n) = serde_json::Number::from_f64(score as f64) {
+            payload.insert("trust_score".to_string(), Value::Number(n));
+        }
+    }
+
     payload
 }
 
@@ -1259,6 +1341,25 @@ pub fn payload_to_bullet(
     if let Some(v) = payload.get("anchors") {
         if let Ok(anchors) = serde_json::from_value::<Vec<Anchor>>(v.clone()) {
             bullet.anchors = anchors;
+        }
+    }
+
+    // STORY-R105 — rehydrate verification state so persisted writes from the
+    // verify CLI survive a get_all round-trip. R102 only mutated payload in
+    // memory; the verify CLI requires durable read-back.
+    if let Some(v) = payload.get("verified_status") {
+        if let Ok(status) = serde_json::from_value::<VerifiedStatus>(v.clone()) {
+            bullet.verified_status = Some(status);
+        }
+    }
+    if let Some(Value::String(s)) = payload.get("verified_at") {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+            bullet.verified_at = Some(dt.with_timezone(&Utc));
+        }
+    }
+    if let Some(Value::Number(n)) = payload.get("trust_score") {
+        if let Some(f) = n.as_f64() {
+            bullet.trust_score = Some(f as f32);
         }
     }
 

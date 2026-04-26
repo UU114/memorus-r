@@ -106,7 +106,38 @@ pub enum Commands {
     Sweep,
 
     /// Show conflicting memory entries
-    Conflicts,
+    Conflicts {
+        /// Filter conflicts by wire-form type (anchor_mismatch, opposing_pair, ...)
+        #[arg(long)]
+        r#type: Option<String>,
+
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Verify bullets against the live filesystem (STORY-R105)
+    Verify {
+        /// Backfill anchors on bullets where `anchors == []`
+        #[arg(long = "rehydrate-anchors")]
+        rehydrate_anchors: bool,
+
+        /// Only verify bullets whose stored verified_status is null or "stale"
+        #[arg(long = "stale-only")]
+        stale_only: bool,
+
+        /// Filter to a single scope (e.g. project:myapp)
+        #[arg(long)]
+        scope: Option<String>,
+
+        /// Compute the report without writing anything to the store
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+
+        /// Output as JSON (shape mirrors `memorus verify --json`)
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Generate shell completion scripts
     Completions {
@@ -437,7 +468,78 @@ mod tests {
     #[test]
     fn test_cli_conflicts() {
         let cli = Cli::parse_from(["memorus-r", "conflicts"]);
-        assert!(matches!(cli.command, Commands::Conflicts));
+        match cli.command {
+            Commands::Conflicts { r#type, json } => {
+                assert!(r#type.is_none());
+                assert!(!json);
+            }
+            _ => panic!("Expected Conflicts command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_conflicts_with_type() {
+        let cli = Cli::parse_from([
+            "memorus-r", "conflicts", "--type", "anchor_mismatch", "--json",
+        ]);
+        match cli.command {
+            Commands::Conflicts { r#type, json } => {
+                assert_eq!(r#type.as_deref(), Some("anchor_mismatch"));
+                assert!(json);
+            }
+            _ => panic!("Expected Conflicts command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_verify_defaults() {
+        let cli = Cli::parse_from(["memorus-r", "verify"]);
+        match cli.command {
+            Commands::Verify {
+                rehydrate_anchors,
+                stale_only,
+                scope,
+                dry_run,
+                json,
+            } => {
+                assert!(!rehydrate_anchors);
+                assert!(!stale_only);
+                assert!(scope.is_none());
+                assert!(!dry_run);
+                assert!(!json);
+            }
+            _ => panic!("Expected Verify command"),
+        }
+    }
+
+    #[test]
+    fn test_cli_verify_all_flags() {
+        let cli = Cli::parse_from([
+            "memorus-r",
+            "verify",
+            "--rehydrate-anchors",
+            "--stale-only",
+            "--scope",
+            "project:foo",
+            "--dry-run",
+            "--json",
+        ]);
+        match cli.command {
+            Commands::Verify {
+                rehydrate_anchors,
+                stale_only,
+                scope,
+                dry_run,
+                json,
+            } => {
+                assert!(rehydrate_anchors);
+                assert!(stale_only);
+                assert_eq!(scope.as_deref(), Some("project:foo"));
+                assert!(dry_run);
+                assert!(json);
+            }
+            _ => panic!("Expected Verify command"),
+        }
     }
 
     #[test]

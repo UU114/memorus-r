@@ -2875,6 +2875,7 @@ dependencies = [
  "colored",
  "memorus-ace",
  "memorus-core",
+ "memorus-providers",
  "memorus-team",
  "serde",
  "serde_json",

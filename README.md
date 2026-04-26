@@ -316,7 +316,31 @@ memorus-r list --user user-1
 
 # Export
 memorus-r export --format json > backup.json
+
+# Memory Trust (STORY-R105):
+memorus-r verify --rehydrate-anchors --dry-run --json
+memorus-r verify --stale-only
+memorus-r conflicts --type anchor_mismatch
 ```
+
+---
+
+## Memory Trust
+
+EPIC-R018 ships a verification layer: bullets carry `Anchor` rows pointing
+at source-file regions, and `FileSystemVerifier` re-checks them at retrieval
+time, returning one of `Verified` / `Stale` / `Unverifiable` /
+`NotApplicable`. Three policies (`Flag` / `Demote` / `Drop`) decide how
+stale rows reach the prompt.
+
+The `memorus-r verify` CLI backfills anchors on legacy bullets and refreshes
+`verified_status` across the store. The full model, configuration table,
+migration steps, and LLM prompt patterns are documented in
+[`doc/verification.md`](doc/verification.md).
+
+The Python sibling lives at [`../doc/verification.md`](../doc/verification.md);
+the JSON report shape and on-disk encoding are byte-identical so the same
+store round-trips across languages.
 
 ### MCP Server (for Claude and other LLM toolchains)
 ```bash

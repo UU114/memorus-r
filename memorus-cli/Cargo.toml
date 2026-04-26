@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 memorus-core = { path = "../memorus-core" }
 memorus-ace = { path = "../memorus-ace", default-features = false }
+memorus-providers = { path = "../memorus-providers" }
 memorus-team = { path = "../memorus-team", optional = true }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"

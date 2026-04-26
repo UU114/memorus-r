@@ -15,6 +15,7 @@ pub mod search;
 pub mod status;
 pub mod sweep;
 pub mod topics;
+pub mod verify;
 #[cfg(feature = "team")]
 pub mod team;
 
@@ -45,7 +46,25 @@ pub async fn dispatch(cmd: &Commands, _config: &MemorusConfig) -> anyhow::Result
         } => list::run(*limit, *offset, sort).await,
         Commands::Forget { id, force } => forget::run(id, *force).await,
         Commands::Sweep => sweep::run().await,
-        Commands::Conflicts => conflicts::run().await,
+        Commands::Conflicts { r#type, json } => {
+            conflicts::run(r#type.as_deref(), *json).await
+        }
+        Commands::Verify {
+            rehydrate_anchors,
+            stale_only,
+            scope,
+            dry_run,
+            json,
+        } => {
+            verify::run(
+                *rehydrate_anchors,
+                *stale_only,
+                scope.as_deref(),
+                *dry_run,
+                *json,
+            )
+            .await
+        }
         Commands::Completions { shell } => completions::run(*shell),
         Commands::Export(args) => export::run(args).await,
         Commands::Import(args) => import_cmd::run(args).await,
