@@ -12,6 +12,7 @@ members = [
     "memorus-cli",
     "memorus-server",
     "memorus-r",
+    "memorus-obsidian",
 ]
 
 [workspace.package]

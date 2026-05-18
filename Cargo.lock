@@ -2921,6 +2921,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "memorus-obsidian"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "clap",
+ "memorus-core",
+ "memorus-team",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "memorus-providers"
 version = "0.1.0"
 dependencies = [
