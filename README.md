@@ -62,9 +62,10 @@ ACE (Adaptive Cognitive Engine) is what separates memorus-r from a simple vector
 | 4 | Distill | Compress candidates into clean, canonical bullet form |
 
 **Three operating modes:**
-- `Rules` — fully local, zero LLM calls, deterministic, fast
+- `Rules` — fully local, zero LLM calls, deterministic, fast. **This is the
+  default**; LLM-based distillation is explicit opt-in.
 - `Llm` — LLM-powered extraction for complex or ambiguous content
-- `Hybrid` — rules first, LLM fills gaps rules missed (default recommended)
+- `Hybrid` — rules first, LLM fills gaps rules missed
 
 The Reflector is configurable at every stage: score thresholds, max bullet length, code line limits, custom privacy patterns, LLM timeout.
 
@@ -126,6 +127,23 @@ Additional features:
 - **Configurable weights** — tune the keyword/semantic balance per use case (default 0.6/0.4)
 
 **Why it matters:** Pure vector search misses exact-match queries. Pure keyword search misses paraphrase. The 4-layer hybrid consistently outperforms either approach alone — especially for short queries or domain-specific terminology.
+
+---
+
+## Behavior notes
+
+A few defaults and behaviors worth knowing before you rely on them:
+
+- **Reflector default is `Rules`** — fully local, no LLM calls. `Hybrid`/`Llm`
+  are explicit opt-in (and require an LLM provider to actually distill).
+- **`add` runs a fail-closed sanitizer.** Both the ACE path (Sanitize → Reflect
+  → Curate) and the direct path (anchored adds / no ingest pipeline) sanitize
+  before persistence; a sanitizer error drops the ingest rather than writing raw
+  content. On the ACE path the `infer` flag is ignored (the Reflector supersedes
+  LLM fact extraction).
+- **`search` returns `global` memories alongside the requested scope** (the
+  scope filter is a union), normalizes scores to `[0, 1]`, and reinforces recall
+  counts on the bullets it returns so frequently used knowledge resists decay.
 
 ---
 
@@ -447,7 +465,7 @@ api_key = "${OPENAI_API_KEY}"
 model = "text-embedding-3-small"
 
 [ace.reflector]
-mode = "hybrid"           # "rules" | "llm" | "hybrid"
+mode = "rules"            # "rules" (default) | "llm" | "hybrid"
 score_threshold = 30
 max_content_len = 500
 

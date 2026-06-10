@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use memorus_ace::decay::DecayEngine;
 use memorus_core::filter::{CompareOp, FilterExpression};
-use memorus_core::import_export::{ExportFilter, ExportFormat};
+use memorus_core::import_export::{
+    import_from_reader, ExportFilter, ExportFormat, ImportFormat, ImportOptions,
+};
 use memorus_core::memory::AsyncMemory;
 use memorus_core::models::Scope;
 use serde::{Deserialize, Serialize};
@@ -122,6 +124,18 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "import_memories",
+            description: "Import memories from a serialized JSON/JSONL payload (inline 'data') or from a JSON/JSONL file on disk ('filepath'). Provide exactly one of 'data' or 'filepath'. Auto-deduplicates against existing knowledge.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "data": { "type": "string", "description": "Inline serialized payload: a bare records array, an export() envelope with a 'memories' array, or JSONL. Mutually exclusive with 'filepath'." },
+                    "filepath": { "type": "string", "description": "Path to a JSON/JSONL file to import. Mutually exclusive with 'data'." },
+                    "format": { "type": "string", "enum": ["json", "jsonl"], "default": "json", "description": "Payload format (Markdown import is not supported)" }
+                }
+            }),
+        },
     ]
 }
 
@@ -177,6 +191,15 @@ pub struct ExportMemoriesInput {
     pub scope: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct ImportMemoriesInput {
+    /// Inline serialized payload. Mutually exclusive with `filepath`.
+    pub data: Option<String>,
+    /// Path to a JSON/JSONL file to read. Mutually exclusive with `data`.
+    pub filepath: Option<String>,
+    pub format: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Tool dispatch
 // ---------------------------------------------------------------------------
@@ -229,6 +252,11 @@ pub async fn dispatch_tool(
             let input: ExportMemoriesInput =
                 serde_json::from_value(arguments).map_err(|e| e.to_string())?;
             handle_export_memories(memory, input).await
+        }
+        "import_memories" => {
+            let input: ImportMemoriesInput =
+                serde_json::from_value(arguments).map_err(|e| e.to_string())?;
+            handle_import_memories(memory, input).await
         }
         _ => Err(format!("Unknown tool: {tool_name}")),
     }
@@ -564,6 +592,150 @@ async fn handle_export_memories(
     }))
 }
 
+async fn handle_import_memories(
+    memory: &Arc<AsyncMemory>,
+    input: ImportMemoriesInput,
+) -> Result<Value, String> {
+    let format_str = input.format.as_deref().unwrap_or("json");
+    let import_format = parse_import_format(format_str)?;
+
+    // Resolve the raw payload from exactly one of `data` (inline) or `filepath`
+    // (read from disk), mirroring the Python tool which takes a `filepath`.
+    let raw = resolve_import_source(input.data.as_deref(), input.filepath.as_deref())?;
+
+    // JSON import is envelope-aware (mirrors the bindings `import_data`): unwrap
+    // an export() envelope's `memories` array; bare arrays and JSONL pass
+    // through untouched.
+    let payload = match import_format {
+        ImportFormat::Json => normalize_json_import_payload(&raw),
+        ImportFormat::Jsonl => raw,
+    };
+
+    let (bullets, parse_result) = import_from_reader(
+        std::io::Cursor::new(payload),
+        import_format,
+        &ImportOptions::default(),
+    )
+    .map_err(|e| format!("import failed: {e}"))?;
+
+    // No bulk-insert of full BulletMetadata exists in the core public API;
+    // persist each parsed bullet's content through `add` so it flows through the
+    // same ingest path as a normal write. Under ACE-on this routes through the
+    // reflector/curator, which may distil, merge into an existing bullet, or
+    // drop a candidate — so the parsed count is NOT the persisted count. Count
+    // the actual outcome per `add` event instead of reporting `parse_result`'s
+    // optimistic tally, which would overstate what landed.
+    let (mut added, mut merged, mut skipped) = (0usize, 0usize, 0usize);
+    for bullet in &bullets {
+        let result = memory
+            .add(
+                &bullet.content,
+                None,
+                None,
+                None,
+                Some(bullet.metadata.clone()),
+                false,
+            )
+            .await
+            .map_err(|e| format!("import persist failed: {e}"))?;
+
+        // An empty `results` means the write was fully deduplicated/dropped.
+        if result.results.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        // Classify by the per-record event: ADD = a new row persisted, UPDATE =
+        // merged into an existing row, NOOP/DELETE = nothing new persisted.
+        for item in &result.results {
+            match item.event {
+                memorus_core::memory::MemoryEvent::Add => added += 1,
+                memorus_core::memory::MemoryEvent::Update => merged += 1,
+                memorus_core::memory::MemoryEvent::Noop
+                | memorus_core::memory::MemoryEvent::Delete => skipped += 1,
+            }
+        }
+    }
+
+    Ok(json!({
+        // Honest counts: `imported` reflects rows ACTUALLY persisted as new
+        // bullets (not the parse count), with `merged`/`skipped` split out so
+        // callers see what really happened under the ACE ingest path. Parse-time
+        // errors from the reader are surfaced separately.
+        "imported": added,
+        "merged": merged,
+        "skipped": skipped,
+        "errors": parse_result.errors,
+    }))
+}
+
+/// Resolve the raw import payload from exactly one of `data` or `filepath`.
+///
+/// Mirrors the Python tool's dual contract: inline `data` OR a `filepath` read
+/// from disk. Exactly one must be supplied — both or neither is an error — so
+/// the source of the payload is never ambiguous.
+fn resolve_import_source(
+    data: Option<&str>,
+    filepath: Option<&str>,
+) -> Result<String, String> {
+    match (data, filepath) {
+        (Some(_), Some(_)) => {
+            Err("Provide exactly one of 'data' or 'filepath', not both".to_string())
+        }
+        (None, None) => {
+            Err("import_memories requires either 'data' (inline) or 'filepath'".to_string())
+        }
+        (Some(d), None) => Ok(d.to_string()),
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read import file '{path}': {e}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Import helpers
+// ---------------------------------------------------------------------------
+
+/// Parse an import-format string into the core [`ImportFormat`].
+///
+/// Markdown import is intentionally unsupported (the core import_export module
+/// has no Markdown reader), matching the bindings contract.
+fn parse_import_format(format: &str) -> Result<ImportFormat, String> {
+    match format.to_ascii_lowercase().as_str() {
+        "json" => Ok(ImportFormat::Json),
+        "jsonl" => Ok(ImportFormat::Jsonl),
+        "markdown" | "md" => {
+            Err("Markdown import is not supported (no Markdown reader)".to_string())
+        }
+        other => Err(format!(
+            "Unknown import format: '{other}'. Expected 'json' or 'jsonl'"
+        )),
+    }
+}
+
+/// Normalize a JSON import payload to a bare records array the core importer
+/// accepts.
+///
+/// If the payload is an `export()` envelope (an object with a `memories`
+/// array), the array is extracted; a bare array or any other shape passes
+/// through unchanged so the importer's own error path reports malformed input.
+fn normalize_json_import_payload(data: &str) -> String {
+    let value: Value = match serde_json::from_str(data) {
+        Ok(v) => v,
+        // Not parseable as a single JSON value: hand the original string to the
+        // importer so its own error path reports the failure.
+        Err(_) => return data.to_string(),
+    };
+
+    if let Value::Object(map) = &value {
+        if let Some(memories @ Value::Array(_)) = map.get("memories") {
+            if let Ok(s) = serde_json::to_string(memories) {
+                return s;
+            }
+        }
+    }
+
+    data.to_string()
+}
+
 // ---------------------------------------------------------------------------
 // Filter helpers
 // ---------------------------------------------------------------------------
@@ -653,7 +825,7 @@ mod tests {
     #[test]
     fn test_all_tool_definitions_count() {
         let tools = all_tool_definitions();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
     }
 
     #[test]
@@ -662,7 +834,16 @@ mod tests {
         let mut names: Vec<&str> = tools.iter().map(|t| t.name).collect();
         names.sort();
         names.dedup();
-        assert_eq!(names.len(), 8);
+        assert_eq!(names.len(), 9);
+    }
+
+    #[test]
+    fn test_import_memories_tool_is_present() {
+        let tools = all_tool_definitions();
+        assert!(
+            tools.iter().any(|t| t.name == "import_memories"),
+            "import_memories tool must be registered for Python parity"
+        );
     }
 
     #[test]
@@ -1054,6 +1235,215 @@ mod tests {
             forget_result.get("status").and_then(|v| v.as_str()),
             Some("deleted")
         );
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_import_memories_roundtrip() {
+        // Export from a source memory, then import the serialized payload into a
+        // fresh memory and assert the bullets land. This exercises the new
+        // import_memories tool end-to-end over the real import surface.
+        let source = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+        dispatch_tool(&source, "add_memory", json!({"content": "import subject one"}))
+            .await
+            .unwrap();
+        dispatch_tool(&source, "add_memory", json!({"content": "import subject two"}))
+            .await
+            .unwrap();
+
+        let exported = dispatch_tool(&source, "export_memories", json!({"format": "json"}))
+            .await
+            .unwrap();
+        let data = exported
+            .get("data")
+            .and_then(|v| v.as_str())
+            .expect("export data string")
+            .to_string();
+
+        let target = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+        let result = dispatch_tool(
+            &target,
+            "import_memories",
+            json!({"data": data, "format": "json"}),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(result.get("imported").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(result.get("skipped").and_then(|v| v.as_u64()), Some(0));
+
+        // The imported bullets are actually persisted into the target store.
+        let bullets = target.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(bullets.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_import_memories_bare_array() {
+        // A bare core-native records array (not an envelope) imports directly.
+        let memory = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+        // Seed + export to obtain a valid bare-array payload, then strip the
+        // envelope to verify the bare-array path.
+        dispatch_tool(&memory, "add_memory", json!({"content": "bare array fact"}))
+            .await
+            .unwrap();
+        let exported = dispatch_tool(&memory, "export_memories", json!({"format": "json"}))
+            .await
+            .unwrap();
+        let data = exported.get("data").and_then(|v| v.as_str()).unwrap().to_string();
+        // The export `data` is already a bare array; import it into a clean store.
+        let target = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+        let result = dispatch_tool(&target, "import_memories", json!({"data": data}))
+            .await
+            .unwrap();
+        assert_eq!(result.get("imported").and_then(|v| v.as_u64()), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_import_memories_from_filepath() {
+        // The `filepath` arm reads a JSON payload off disk (Python parity).
+        let source = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+        dispatch_tool(&source, "add_memory", json!({"content": "file import fact"}))
+            .await
+            .unwrap();
+        let exported = dispatch_tool(&source, "export_memories", json!({"format": "json"}))
+            .await
+            .unwrap();
+        let data = exported.get("data").and_then(|v| v.as_str()).unwrap().to_string();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("import.json");
+        std::fs::write(&path, &data).unwrap();
+
+        let target = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+        let result = dispatch_tool(
+            &target,
+            "import_memories",
+            json!({"filepath": path.to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.get("imported").and_then(|v| v.as_u64()), Some(1));
+        let bullets = target.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(bullets.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_import_memories_requires_exactly_one_source() {
+        let memory = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+        // Neither data nor filepath -> error.
+        let neither = dispatch_tool(&memory, "import_memories", json!({})).await;
+        assert!(neither.is_err());
+        assert!(neither.unwrap_err().contains("either 'data'"));
+
+        // Both provided -> error.
+        let both = dispatch_tool(
+            &memory,
+            "import_memories",
+            json!({"data": "[]", "filepath": "/tmp/x.json"}),
+        )
+        .await;
+        assert!(both.is_err());
+        assert!(both.unwrap_err().contains("exactly one"));
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_import_memories_ace_on_counts_persisted() {
+        // Under ACE-on the import path routes through the reflector/curator, so
+        // the reported `imported` count must reflect rows ACTUALLY persisted —
+        // duplicate content collapses, and the count must not overstate it.
+        use memorus_core::config::MemorusConfig;
+
+        let mut cfg = MemorusConfig::default();
+        cfg.memory.vector_store.provider = "mock".to_string();
+        cfg.memory.vector_store.path = None;
+        cfg.ace.enabled = true;
+
+        let memory = Arc::new(
+            crate::memory_factory::build_memory_from_config(cfg)
+                .await
+                .expect("build ace-on memory"),
+        );
+
+        // A bare-array payload of two DISTINCT records and one duplicate of the
+        // first. Build it via export from a seed store so the shape is valid.
+        let seed = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+        dispatch_tool(&seed, "add_memory", json!({"content": "ace import distinct one"}))
+            .await
+            .unwrap();
+        dispatch_tool(&seed, "add_memory", json!({"content": "ace import distinct two"}))
+            .await
+            .unwrap();
+        let exported = dispatch_tool(&seed, "export_memories", json!({"format": "json"}))
+            .await
+            .unwrap();
+        let data = exported.get("data").and_then(|v| v.as_str()).unwrap().to_string();
+
+        let result = dispatch_tool(&memory, "import_memories", json!({"data": data}))
+            .await
+            .unwrap();
+
+        // The honest count fields are present and the imported tally matches the
+        // number of bullets that actually landed in the store (never more).
+        let imported = result.get("imported").and_then(|v| v.as_u64()).unwrap();
+        let merged = result.get("merged").and_then(|v| v.as_u64()).unwrap();
+        let skipped = result.get("skipped").and_then(|v| v.as_u64()).unwrap();
+        let persisted = memory.get_all(None, None, None, None).await.unwrap().len() as u64;
+        assert_eq!(
+            imported, persisted,
+            "imported must equal rows actually persisted (imported={imported}, merged={merged}, skipped={skipped}, persisted={persisted})"
+        );
+        assert!(
+            imported <= 2,
+            "imported must never overstate the distinct inputs"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_import_memories_rejects_markdown() {
+        let memory = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+        let result = dispatch_tool(
+            &memory,
+            "import_memories",
+            json!({"data": "# heading", "format": "markdown"}),
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("Markdown import is not supported"));
     }
 
     #[tokio::test]

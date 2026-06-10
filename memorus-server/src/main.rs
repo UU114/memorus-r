@@ -71,9 +71,21 @@ enum DaemonAction {
         config: Option<String>,
     },
     /// Stop the daemon process.
-    Stop,
+    Stop {
+        /// Path to memorus config file (TOML or YAML). When set, the daemon's
+        /// configured `[daemon] ipc_path` is resolved so `stop` targets the
+        /// same socket `start --config` bound — mirroring `start`.
+        #[arg(long)]
+        config: Option<String>,
+    },
     /// Check daemon status.
-    Status,
+    Status {
+        /// Path to memorus config file (TOML or YAML). When set, the daemon's
+        /// configured `[daemon] ipc_path` is resolved so `status` probes the
+        /// same socket `start --config` bound — mirroring `start`.
+        #[arg(long)]
+        config: Option<String>,
+    },
 }
 
 fn main() {
@@ -140,20 +152,23 @@ async fn handle_serve(
 
     // Parse the comma-separated CORS origins into a Vec. An explicit "*" (or an
     // empty/whitespace-only list) keeps the permissive default; any concrete
-    // list restricts CORS to those origins.
-    let cors_origins: Option<Vec<String>> = cors_origins.and_then(|raw| {
-        let origins: Vec<String> = raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if origins.is_empty() || origins.iter().any(|o| o == "*") {
-            // Permissive: caller passed "*" or nothing usable.
-            None
-        } else {
-            Some(origins)
-        }
-    });
+    // list restricts CORS to those origins. Fail-closed: a malformed origin
+    // entry refuses to start (exit 2) rather than silently degrading the
+    // allow-list to permissive — mirroring the auth-hardening guards above.
+    let cors_origins: Option<Vec<String>> = match cors_origins {
+        Some(raw) => match parse_cors_origins(&raw) {
+            Ok(origins) => origins,
+            Err(bad) => {
+                eprintln!(
+                    "Refusing to start: malformed CORS origin {bad:?} in --cors-origins. \
+                     Each entry must be a valid HTTP Origin header value (e.g. \
+                     'https://app.example.com'), or pass '*' for permissive CORS."
+                );
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
 
     // Initialize the memory engine. Load the config file when provided so the
     // configured (possibly persistent) vector store is used; otherwise fall
@@ -222,8 +237,11 @@ fn handle_daemon(action: DaemonAction) {
                 std::process::exit(1);
             }
         }
-        DaemonAction::Stop => {
-            let config = DaemonConfig::default();
+        DaemonAction::Stop { config: config_path } => {
+            // Resolve the configured ipc_path so `stop` targets the same socket
+            // `start --config` bound. Without a config the default socket path
+            // applies (unchanged behavior).
+            let config = resolve_server_daemon_config(config_path);
             let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
             let client = rt.block_on(daemon_client::DaemonClient::connect(Some(
                 &config.socket_path,
@@ -237,17 +255,52 @@ fn handle_daemon(action: DaemonAction) {
                 println!("Daemon is not running");
             }
         }
-        DaemonAction::Status => {
-            let config = DaemonConfig::default();
-            match DaemonServer::is_running(&config.pid_path) {
-                Ok(true) => {
-                    let pid = std::fs::read_to_string(&config.pid_path)
-                        .unwrap_or_else(|_| "?".to_string());
-                    println!("Daemon is running (PID: {})", pid.trim());
+        DaemonAction::Status { config: config_path } => {
+            // Resolve the configured ipc_path so `status` probes the same socket
+            // `start --config` bound. When a config selects a custom ipc_path,
+            // liveness is determined by whether the daemon answers on that
+            // socket; otherwise the default PID-file check applies.
+            let has_config = config_path.is_some();
+            let config = resolve_server_daemon_config(config_path);
+            if has_config {
+                let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+                let client = rt.block_on(daemon_client::DaemonClient::connect(Some(
+                    &config.socket_path,
+                )));
+                if client.is_daemon_mode() {
+                    println!("Daemon is running (socket: {})", config.socket_path);
+                } else {
+                    println!("Daemon is not running");
                 }
-                Ok(false) => println!("Daemon is not running"),
-                Err(e) => eprintln!("Error checking daemon status: {e}"),
+            } else {
+                match DaemonServer::is_running(&config.pid_path) {
+                    Ok(true) => {
+                        let pid = std::fs::read_to_string(&config.pid_path)
+                            .unwrap_or_else(|_| "?".to_string());
+                        println!("Daemon is running (PID: {})", pid.trim());
+                    }
+                    Ok(false) => println!("Daemon is not running"),
+                    Err(e) => eprintln!("Error checking daemon status: {e}"),
+                }
             }
+        }
+    }
+}
+
+/// Resolve a server [`DaemonConfig`] from an optional memorus config path,
+/// folding the configured `[daemon] ipc_path` into `socket_path` exactly as
+/// `start` does. On a config load failure the process exits 1 (a malformed
+/// config must not silently fall back to the default socket).
+fn resolve_server_daemon_config(config_path: Option<String>) -> DaemonConfig {
+    let base = DaemonConfig {
+        memorus_config_path: config_path.map(PathBuf::from),
+        ..DaemonConfig::default()
+    };
+    match DaemonServer::resolve_daemon_config(base) {
+        Ok((resolved, _)) => resolved,
+        Err(e) => {
+            eprintln!("Failed to resolve daemon config: {e}");
+            std::process::exit(1);
         }
     }
 }
@@ -260,6 +313,42 @@ fn tracing_subscriber_init() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .try_init();
+}
+
+/// Parse and validate a comma-separated `--cors-origins` value, fail-closed.
+///
+/// Returns:
+/// * `Ok(None)` — the caller passed `"*"` or nothing usable, keeping the
+///   permissive default.
+/// * `Ok(Some(list))` — a concrete, fully validated allow-list. Every entry is
+///   guaranteed to parse as an HTTP Origin header value, so the REST layer
+///   never has to silently drop a bad entry.
+/// * `Err(bad)` — at least one non-empty entry is not a valid header value;
+///   `bad` is the offending entry so the caller can refuse to start.
+fn parse_cors_origins(raw: &str) -> Result<Option<Vec<String>>, String> {
+    use memorus_server::rest::http::HeaderValue;
+
+    let entries: Vec<&str> = raw
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    // Explicit "*" or an empty/whitespace-only list → permissive default.
+    if entries.is_empty() || entries.contains(&"*") {
+        return Ok(None);
+    }
+
+    let mut origins = Vec::with_capacity(entries.len());
+    for entry in entries {
+        // Fail-closed: a value the REST CORS layer could not turn into a header
+        // is a misconfiguration, not something to drop silently.
+        if HeaderValue::from_str(entry).is_err() {
+            return Err(entry.to_string());
+        }
+        origins.push(entry.to_string());
+    }
+    Ok(Some(origins))
 }
 
 /// Return true if `bind` is a loopback host (safe to serve unauthenticated).
@@ -279,7 +368,79 @@ fn is_loopback_bind(bind: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback_bind;
+    use super::{is_loopback_bind, parse_cors_origins, resolve_server_daemon_config};
+
+    #[test]
+    fn cors_star_or_empty_is_permissive() {
+        // Explicit "*" keeps the permissive default.
+        assert_eq!(parse_cors_origins("*").unwrap(), None);
+        // Whitespace-only / empty list is permissive too.
+        assert_eq!(parse_cors_origins("").unwrap(), None);
+        assert_eq!(parse_cors_origins("  ,  ").unwrap(), None);
+        // "*" mixed into a list still collapses to permissive.
+        assert_eq!(
+            parse_cors_origins("https://app.example.com, *").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn cors_valid_list_is_restricted() {
+        let parsed = parse_cors_origins("https://a.example.com, https://b.example.com")
+            .unwrap()
+            .expect("a concrete allow-list");
+        assert_eq!(
+            parsed,
+            vec![
+                "https://a.example.com".to_string(),
+                "https://b.example.com".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn cors_malformed_origin_is_rejected() {
+        // A control character cannot appear in an HTTP header value, so this
+        // entry must fail-closed (returned as the offending value) rather than
+        // being silently dropped.
+        let bad = "http://evil\u{0007}.com";
+        let raw = format!("https://ok.example.com, {bad}");
+        let err = parse_cors_origins(&raw).unwrap_err();
+        assert_eq!(err, bad);
+    }
+
+    #[test]
+    fn stop_status_resolve_configured_ipc_path() {
+        use std::io::Write;
+
+        // A config file that sets a custom [daemon] ipc_path must be honored by
+        // the stop/status path resolver, exactly as `start` does.
+        let toml = r#"
+[daemon]
+ipc_path = "/tmp/memorus-custom-stopstatus.sock"
+
+[ace.retrieval]
+semantic_weight = 0.25
+recency_weight = 0.25
+frequency_weight = 0.25
+decay_weight = 0.25
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.toml");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(toml.as_bytes()).unwrap();
+
+        let resolved = resolve_server_daemon_config(Some(path.to_string_lossy().to_string()));
+        assert_eq!(resolved.socket_path, "/tmp/memorus-custom-stopstatus.sock");
+    }
+
+    #[test]
+    fn stop_status_no_config_keeps_default_ipc_path() {
+        // Without a config the default socket path applies (unchanged behavior).
+        let default_socket = super::DaemonConfig::default().socket_path;
+        let resolved = resolve_server_daemon_config(None);
+        assert_eq!(resolved.socket_path, default_socket);
+    }
 
     #[test]
     fn loopback_addresses_are_recognized() {

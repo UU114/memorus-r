@@ -70,15 +70,32 @@ impl From<&core::ReflectorConfig> for AceReflectorConfig {
 
 /// Build a Generator config from the core retrieval config.
 ///
-/// Only `scope_boost` is mapped (Python parity + ace `ScopeConfig` flow). The
-/// 2-weight Generator model (keyword/semantic) is intentionally NOT mapped
-/// from the 4-weight core `RetrievalConfig` — see the CROSS-LANGUAGE NOTE on
-/// `memorus_core::config::RetrievalConfig`.
+/// Mapping decision, field by field (only fields with a FAITHFUL semantic are
+/// derived; everything else keeps the ace `GeneratorConfig::default()`):
+///
+/// * `scope_boost` -> `ScopeConfig.scope_boost` — direct 1:1 semantic (a
+///   multiplier on scope-matching bullets), faithfully mapped.
+/// * `token_budget` — a faithful 1:1 value, but it is NOT a `GeneratorConfig`
+///   field; it lives on `TokenBudget`/`SearchConfig` and is derived separately
+///   via [`token_budget_from`] (and consumed by `AceSearchPipeline`). Kept out
+///   of this struct on purpose so the budget stays a per-search knob.
+/// * `semantic_weight` / `recency_weight` / `frequency_weight` / `decay_weight`
+///   (the core 4-way model) -> the Generator's 2-way `keyword_weight` /
+///   `semantic_weight` split is INTENTIONALLY NOT derived. The two are
+///   different retrieval abstractions (native vector-store scoring vs. the
+///   keyword/semantic `ScoreMerger`); any name-based conversion would be lossy
+///   and is explicitly forbidden by the CROSS-LANGUAGE NOTE on
+///   `memorus_core::config::RetrievalConfig`. In particular `recency_weight`
+///   (a weight in a normalized sum) has NO faithful mapping to the Generator's
+///   multiplicative `recency_factor`/`recency_window`, so those keep defaults.
 pub fn generator_config_from(r: &core::RetrievalConfig) -> GeneratorConfig {
     GeneratorConfig {
         scope_config: ScopeConfig {
             scope_boost: r.scope_boost,
         },
+        // keyword_weight / semantic_weight / recency_factor / recency_window /
+        // l1_l2_l3 bonuses / max_results: ace defaults — see the doc above for
+        // why the core 4-weight model is not mechanically converted here.
         ..GeneratorConfig::default()
     }
 }

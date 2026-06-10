@@ -260,7 +260,7 @@ impl DaemonServer {
     /// `consolidate`, `curator` (bridged from `[ace.curator]`), and the IPC
     /// `socket_path` (`[daemon] ipc_path`). On the no-config path the struct
     /// defaults apply unchanged.
-    fn resolve_daemon_config(
+    pub fn resolve_daemon_config(
         mut config: DaemonConfig,
     ) -> Result<(DaemonConfig, memorus_core::config::MemorusConfig)> {
         let memorus_config = match &config.memorus_config_path {
@@ -541,13 +541,30 @@ impl DaemonServer {
             Some(RpcMethod::Ping) => RpcResponse::ok(req.id, serde_json::json!("pong")),
 
             Some(RpcMethod::Recall) => {
-                // Stub: recall is not yet implemented (needs ONNX model)
-                RpcResponse::ok(req.id, serde_json::json!({ "results": [] }))
+                // The daemon RPC surface does not (yet) carry a memory engine
+                // handle into per-request dispatch, so recall cannot run the
+                // real search pipeline here. Returning an empty result set would
+                // be a silent no-op that masks the missing capability, so we
+                // fail explicitly instead.
+                RpcResponse::error(
+                    req.id,
+                    protocol::INTERNAL_ERROR,
+                    "recall is not available over the daemon RPC surface; \
+                     use the REST/MCP entrypoint or the in-process engine",
+                )
             }
 
             Some(RpcMethod::Curate) => {
-                // Stub: curate is not yet implemented
-                RpcResponse::ok(req.id, serde_json::json!({ "candidates": [] }))
+                // Curation runs through the IdleOrchestrator's consolidate pass
+                // (see `consolidate_now`); there is no separate per-request
+                // curate pipeline wired here. Fail explicitly rather than
+                // returning an empty candidate list that hides the gap.
+                RpcResponse::error(
+                    req.id,
+                    protocol::INTERNAL_ERROR,
+                    "curate is not available over the daemon RPC surface; \
+                     use consolidate_now to run the curator",
+                )
             }
 
             Some(RpcMethod::SessionRegister) => {
@@ -949,7 +966,9 @@ ipc_path = "/tmp/custom-daemon.sock"
     }
 
     #[tokio::test]
-    async fn test_handle_recall_stub() {
+    async fn test_handle_recall_returns_explicit_error() {
+        // Recall is not wired into the daemon RPC dispatch; it must fail
+        // explicitly rather than silently returning an empty result set.
         let server = DaemonServer::new(DaemonConfig::default());
 
         let req = RpcRequest::new(
@@ -964,12 +983,17 @@ ipc_path = "/tmp/custom-daemon.sock"
             &req,
         )
         .await;
-        assert!(resp.is_ok());
-        assert_eq!(resp.result.unwrap(), serde_json::json!({"results": []}));
+        assert!(!resp.is_ok());
+        assert_eq!(
+            resp.error.as_ref().unwrap().code,
+            protocol::INTERNAL_ERROR
+        );
     }
 
     #[tokio::test]
-    async fn test_handle_curate_stub() {
+    async fn test_handle_curate_returns_explicit_error() {
+        // Curate has no per-request pipeline here (consolidate_now runs the
+        // curator); it must fail explicitly, not return an empty candidate list.
         let server = DaemonServer::new(DaemonConfig::default());
 
         let req = RpcRequest::new(1, "curate", serde_json::json!({}));
@@ -980,10 +1004,10 @@ ipc_path = "/tmp/custom-daemon.sock"
             &req,
         )
         .await;
-        assert!(resp.is_ok());
+        assert!(!resp.is_ok());
         assert_eq!(
-            resp.result.unwrap(),
-            serde_json::json!({"candidates": []})
+            resp.error.as_ref().unwrap().code,
+            protocol::INTERNAL_ERROR
         );
     }
 

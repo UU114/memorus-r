@@ -193,8 +193,15 @@ pub(crate) static DB_CONNECTION_LAYER: PiiLayer = PiiLayer {
 // Layer 11: Generic Secrets
 // ---------------------------------------------------------------------------
 
+// UNION with Python `password_field`: add `token` and `credential` keywords.
+// Python redacts `token=<any value>` and `credential=<any value>`; the Rust
+// `oauth_token` layer only catches `token` values of length >= 20, so SHORT
+// `token=<value>` and ALL `credential=<value>` previously slipped through. The
+// keyword is added here (the most general keyword-anchored secret layer) so the
+// cross-language union holds. Long `token=` values are still redacted earlier
+// by `oauth_token`; this layer mops up the short ones the length floor misses.
 pub(crate) static SECRETS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(password|secret|passwd|pwd)\s*[:=]\s*\S+")
+    Regex::new(r"(?i)(password|secret|passwd|pwd|token|credential)\s*[:=]\s*\S+")
         .expect("secrets regex must compile")
 });
 

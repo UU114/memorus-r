@@ -40,3 +40,31 @@ pub(crate) struct CompiledCustomPattern {
     pub compiled: regex::Regex,
     pub replacement: String,
 }
+
+/// Error returned when a user-supplied custom pattern fails to compile.
+///
+/// Carries the offending pattern name + regex so the failure is actionable at
+/// construction time (fail-closed: an invalid PII pattern must not be silently
+/// dropped, which would leave the data it was meant to redact exposed).
+#[derive(Debug)]
+pub struct InvalidCustomPattern {
+    pub name: String,
+    pub regex: String,
+    pub source: regex::Error,
+}
+
+impl std::fmt::Display for InvalidCustomPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "invalid custom privacy pattern '{}' ({}): {}",
+            self.name, self.regex, self.source
+        )
+    }
+}
+
+impl std::error::Error for InvalidCustomPattern {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}

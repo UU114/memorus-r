@@ -42,10 +42,12 @@ struct Counters {
 }
 
 /// Run the verify command.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     rehydrate_anchors: bool,
     stale_only: bool,
     scope_filter: Option<&str>,
+    user_id: Option<&str>,
     dry_run: bool,
     as_json: bool,
 ) -> anyhow::Result<()> {
@@ -57,6 +59,7 @@ pub async fn run(
         rehydrate_anchors,
         stale_only,
         scope_filter,
+        user_id,
         dry_run,
         as_json,
     )
@@ -64,12 +67,14 @@ pub async fn run(
 }
 
 /// Inner implementation taking a constructed `AsyncMemory` for testability.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_with_memory(
     memory: &AsyncMemory,
     cfg: &MemorusConfig,
     rehydrate_anchors: bool,
     stale_only: bool,
     scope_filter: Option<&str>,
+    user_id: Option<&str>,
     dry_run: bool,
     as_json: bool,
 ) -> anyhow::Result<()> {
@@ -81,7 +86,7 @@ pub async fn run_with_memory(
         .resolve_project_root()
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default());
 
-    let bullets = match memory.get_all(None, None, None, None).await {
+    let bullets = match memory.get_all(user_id, None, None, None).await {
         Ok(list) => list,
         Err(e) => {
             tracing::warn!("verify: get_all failed: {e:#}");
@@ -329,7 +334,7 @@ mod tests {
         let before = mem.get_all(None, None, None, None).await.unwrap();
         assert!(before.iter().all(|b| b.verified_status.is_none()));
 
-        run_with_memory(&mem, &cfg, false, false, None, true, true)
+        run_with_memory(&mem, &cfg, false, false, None, None, true, true)
             .await
             .unwrap();
 
@@ -363,7 +368,7 @@ mod tests {
         let before = mem.get_all(None, None, None, None).await.unwrap();
         assert!(before.iter().any(|b| b.anchors.is_empty()));
 
-        run_with_memory(&mem, &cfg, true, false, None, false, true)
+        run_with_memory(&mem, &cfg, true, false, None, None, false, true)
             .await
             .unwrap();
 
@@ -418,7 +423,7 @@ mod tests {
 
         // Run with --stale-only --dry-run --json so we can inspect counters
         // without disturbing the persisted state.
-        run_with_memory(&mem, &cfg, false, true, None, true, true)
+        run_with_memory(&mem, &cfg, false, true, None, None, true, true)
             .await
             .unwrap();
 
@@ -433,7 +438,50 @@ mod tests {
         assert_eq!(still_verified, 1, "stale-only must skip verified rows");
     }
 
-    /// Test 4: conflicts type filter (mirrors the unit test in conflicts.rs
+    /// Test 4: --user-id filters get_all so only the requested user's bullets
+    /// are loaded and verified. A second user's bullet is left untouched.
+    #[tokio::test]
+    async fn user_id_filter_scopes_verified_bullets() {
+        let tmp = TempDir::new().unwrap();
+        write_tree(tmp.path(), &[("src/a.rs", "fn alpha() {}\n")]);
+        let cfg = build_config(tmp.path());
+        let mem = AsyncMemory::new(cfg.clone()).await.unwrap();
+
+        let anchor = make_anchor("src/a.rs", "fn alpha() {}");
+        // One bullet owned by "alice", one by "bob".
+        for uid in ["alice", "bob"] {
+            mem.add_with_anchors(
+                "rule",
+                Some(uid),
+                None,
+                None,
+                None,
+                false,
+                vec![anchor.clone()],
+            )
+            .await
+            .unwrap();
+        }
+
+        // Verify only alice's bullets with write-back enabled.
+        run_with_memory(&mem, &cfg, false, false, None, Some("alice"), false, true)
+            .await
+            .unwrap();
+
+        // alice's row carries a verified_status; bob's stays None (unloaded).
+        let alice = mem.get_all(Some("alice"), None, None, None).await.unwrap();
+        let bob = mem.get_all(Some("bob"), None, None, None).await.unwrap();
+        assert!(
+            alice.iter().all(|b| b.verified_status.is_some()),
+            "alice's bullets should be verified"
+        );
+        assert!(
+            bob.iter().all(|b| b.verified_status.is_none()),
+            "bob's bullets must not be touched when --user-id=alice"
+        );
+    }
+
+    /// Test 5: conflicts type filter (mirrors the unit test in conflicts.rs
     /// but exercised via the flag parsing path documented for the verify
     /// suite).  Uses the public ConflictType API to confirm wire form
     /// mapping.

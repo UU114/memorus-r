@@ -79,7 +79,7 @@ async fn test_initialized_notification_no_response() {
 }
 
 #[tokio::test]
-async fn test_list_tools_returns_8() {
+async fn test_list_tools_returns_9() {
     let mut server = make_server().await;
 
     let resp = rpc_call(&mut server, json!({
@@ -91,7 +91,7 @@ async fn test_list_tools_returns_8() {
     .unwrap();
 
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
 
     // Verify each tool has required fields
     for tool in tools {
@@ -318,7 +318,7 @@ async fn test_full_mcp_lifecycle() {
     }))
     .await
     .unwrap();
-    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 9);
 
     // 4. add_memory
     let resp = call_tool(

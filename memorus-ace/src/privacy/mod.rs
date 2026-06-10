@@ -7,7 +7,9 @@
 pub mod patterns;
 pub mod types;
 
-use types::{CompiledCustomPattern, CustomPattern, FilteredItem, SanitizeResult};
+use types::{
+    CompiledCustomPattern, CustomPattern, FilteredItem, InvalidCustomPattern, SanitizeResult,
+};
 
 use crate::privacy::patterns::builtin_layers;
 
@@ -36,7 +38,8 @@ impl PrivacyEngine {
     /// Create a new engine with built-in layers plus a set of custom patterns.
     ///
     /// Any pattern whose regex fails to compile is silently skipped (logged at
-    /// warn level).
+    /// warn level). Use [`try_with_custom_patterns`](Self::try_with_custom_patterns)
+    /// when invalid user-supplied patterns must fail loudly instead.
     pub fn with_custom_patterns(patterns: Vec<CustomPattern>) -> Self {
         let compiled = patterns
             .into_iter()
@@ -45,6 +48,36 @@ impl PrivacyEngine {
         Self {
             custom_patterns: compiled,
         }
+    }
+
+    /// Fail-closed sibling of [`with_custom_patterns`](Self::with_custom_patterns):
+    /// any custom pattern whose regex fails to compile aborts construction with
+    /// the offending pattern name + regex error. Used when patterns come from
+    /// user config, where a bad regex is a configuration error that must surface
+    /// loudly rather than silently disable PII redaction.
+    pub fn try_with_custom_patterns(
+        patterns: Vec<CustomPattern>,
+    ) -> Result<Self, InvalidCustomPattern> {
+        let mut compiled = Vec::with_capacity(patterns.len());
+        for p in patterns {
+            match regex::Regex::new(&p.regex_str) {
+                Ok(re) => compiled.push(CompiledCustomPattern {
+                    name: p.name,
+                    compiled: re,
+                    replacement: p.replacement,
+                }),
+                Err(e) => {
+                    return Err(InvalidCustomPattern {
+                        name: p.name,
+                        regex: p.regex_str,
+                        source: e,
+                    })
+                }
+            }
+        }
+        Ok(Self {
+            custom_patterns: compiled,
+        })
     }
 
     /// Add a single custom pattern at runtime. If the regex fails to compile
@@ -169,9 +202,29 @@ mod tests {
 
     #[test]
     fn test_api_key_github() {
+        // Bare token (no keyword label): the api_key layer is the attribution.
+        // A `token:`-labelled github key is still redacted, but the secrets
+        // layer (which now includes the `token` keyword) wins the final token —
+        // see `test_labelled_github_token_still_redacted`. Either way the body
+        // never survives, which is the security contract.
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij");
+        assert!(r.clean.contains("[REDACTED:API_KEY]"));
+        assert_eq!(r.filtered[0].layer, "api_key");
+    }
+
+    #[test]
+    fn test_labelled_github_token_still_redacted() {
+        // `token: ghp_...` — api_key fires first (so the body is gone), then the
+        // secrets layer re-wraps the placeholder. The secret body must NOT
+        // survive regardless of which sentinel wins.
         let engine = PrivacyEngine::new();
         let r = engine.sanitize("token: ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij");
-        assert!(r.clean.contains("[REDACTED:API_KEY]"));
+        assert!(
+            !r.clean.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij"),
+            "github token body leaked: {}",
+            r.clean
+        );
         assert_eq!(r.filtered[0].layer, "api_key");
     }
 
@@ -492,6 +545,34 @@ mod tests {
         assert!(r.clean.contains("[REDACTED:SECRET]"));
     }
 
+    #[test]
+    fn test_secrets_token_short_value() {
+        // A SHORT `token=` value (< 20 chars) is below the oauth_token length
+        // floor, so it must be caught by the secrets layer (Python parity).
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("token=abc123");
+        assert!(r.clean.contains("[REDACTED"), "short token leaked: {}", r.clean);
+        assert!(!r.clean.contains("abc123"), "short token value leaked: {}", r.clean);
+    }
+
+    #[test]
+    fn test_secrets_credential_any_value() {
+        // `credential=` has no dedicated layer; the secrets layer must redact it
+        // regardless of value length (Python `password_field` parity).
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("credential=xy");
+        assert!(r.clean.contains("[REDACTED:SECRET]"), "credential leaked: {}", r.clean);
+        assert!(!r.clean.contains("=xy"), "credential value leaked: {}", r.clean);
+    }
+
+    #[test]
+    fn test_secrets_credential_colon() {
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("credential: s3cr3t-value");
+        assert!(r.clean.contains("[REDACTED:SECRET]"));
+        assert!(!r.clean.contains("s3cr3t-value"), "credential value leaked: {}", r.clean);
+    }
+
     // -- Layer 12: File Paths ------------------------------------------------
 
     #[test]
@@ -609,6 +690,36 @@ mod tests {
         let r = engine.sanitize("test text");
         assert_eq!(r.clean, "test text");
         assert!(r.filtered.is_empty());
+    }
+
+    #[test]
+    fn test_try_with_custom_patterns_ok() {
+        let good = CustomPattern {
+            name: "internal_id".to_string(),
+            regex_str: r"INT-\d{6}".to_string(),
+            replacement: "[REDACTED:INTERNAL_ID]".to_string(),
+        };
+        let engine = PrivacyEngine::try_with_custom_patterns(vec![good])
+            .expect("valid pattern must compile");
+        let r = engine.sanitize("Reference: INT-123456");
+        assert!(r.clean.contains("[REDACTED:INTERNAL_ID]"));
+    }
+
+    #[test]
+    fn test_try_with_custom_patterns_fails_loudly_on_invalid_regex() {
+        // Fail-closed: an invalid user regex must abort construction, not be
+        // silently dropped (which would leave the target data exposed).
+        let bad = CustomPattern {
+            name: "broken".to_string(),
+            regex_str: r"(unclosed".to_string(),
+            replacement: "[GONE]".to_string(),
+        };
+        let err = match PrivacyEngine::try_with_custom_patterns(vec![bad]) {
+            Ok(_) => panic!("invalid regex must fail loudly"),
+            Err(e) => e,
+        };
+        assert_eq!(err.name, "broken");
+        assert!(err.to_string().contains("broken"));
     }
 
     // -- Edge cases ----------------------------------------------------------

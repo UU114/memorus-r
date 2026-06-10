@@ -53,6 +53,7 @@ pub async fn dispatch(cmd: &Commands, _config: &MemorusConfig) -> anyhow::Result
             rehydrate_anchors,
             stale_only,
             scope,
+            user_id,
             dry_run,
             json,
         } => {
@@ -60,6 +61,7 @@ pub async fn dispatch(cmd: &Commands, _config: &MemorusConfig) -> anyhow::Result
                 *rehydrate_anchors,
                 *stale_only,
                 scope.as_deref(),
+                user_id.as_deref(),
                 *dry_run,
                 *json,
             )

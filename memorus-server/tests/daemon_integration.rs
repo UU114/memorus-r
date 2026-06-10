@@ -99,18 +99,16 @@ async fn test_daemon_session_lifecycle() {
     .await;
     assert!(resp.is_ok());
 
-    // Recall stub
+    // Recall is not wired into the daemon RPC surface: it must return an
+    // explicit error rather than a silent empty result set.
     let resp = rpc_call(
         &socket_path,
         "recall",
         serde_json::json!({"query": "test", "top_k": 5}),
     )
     .await;
-    assert!(resp.is_ok());
-    assert_eq!(
-        resp.result.unwrap(),
-        serde_json::json!({"results": []})
-    );
+    assert!(!resp.is_ok());
+    assert!(resp.error.is_some());
 
     // Shutdown
     let resp = rpc_call(&socket_path, "shutdown", serde_json::Value::Null).await;
@@ -296,9 +294,10 @@ async fn test_daemon_client_integration() {
     client.session_register("client-test").await.unwrap();
     client.session_unregister("client-test").await.unwrap();
 
-    // Recall
-    let result = client.recall("hello", 3).await.unwrap();
-    assert_eq!(result, serde_json::json!({"results": []}));
+    // Recall is not available over the daemon RPC surface: the daemon returns
+    // an explicit error, which the client surfaces as an Err.
+    let err = client.recall("hello", 3).await.unwrap_err();
+    assert!(matches!(err, memorus_server::daemon::error::DaemonError::Rpc { .. }));
 
     // Shutdown
     client.shutdown().await.unwrap();

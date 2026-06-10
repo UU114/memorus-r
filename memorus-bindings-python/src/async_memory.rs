@@ -137,7 +137,7 @@ impl AsyncMemory {
         // matching the sync `Memory`. Without this the async direct path
         // persisted RAW UNSANITIZED content and skipped every ACE engine even
         // though `ace.enabled` defaults to true.
-        crate::memory::attach_ace_pipelines_async(&mut inner, &config);
+        crate::memory::attach_ace_pipelines_async(&mut inner, &config)?;
         Ok(Self {
             inner: Arc::new(inner),
             rt: Arc::new(rt),
@@ -222,6 +222,15 @@ impl AsyncMemory {
         // awaited inside this wrapper's own runtime (the future already runs on
         // `self.rt`), so no separate runtime is needed here.
         let team_scope = is_team_scope(scope);
+        // Parse the requested team scope up-front so the merge can re-apply the
+        // (team ∪ global) scope boundary over the local arm. The broad
+        // vector-store filter is intentionally NOT applied to the local search
+        // (the merge spans both pools); scope filtering happens inside the merge.
+        let team_scope_parsed = if team_scope {
+            Some(conversions::parse_scope_string(scope.unwrap_or("global"))?)
+        } else {
+            None
+        };
         let filter = if team_scope {
             // No scope filter on the local search: the merge spans both pools.
             filter
@@ -236,8 +245,14 @@ impl AsyncMemory {
                 .map_err(|e| PyRuntimeError::new_err(format!("search failed: {e}")))?;
             if team_scope {
                 let top_k = limit.unwrap_or(results.len().max(1));
-                let merged =
-                    team::team_shadow_merge_async(&results, &query, top_k, team_pool_path).await?;
+                let merged = team::team_shadow_merge_async(
+                    &results,
+                    &query,
+                    top_k,
+                    team_pool_path,
+                    team_scope_parsed,
+                )
+                .await?;
                 return Python::with_gil(|py| {
                     Ok(team::merged_results_to_pylist(py, &merged)?
                         .into_any()

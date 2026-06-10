@@ -88,56 +88,82 @@ pub(crate) fn filter_to_pg_sql(
             // Defense-in-depth against SQL injection: the field name is interpolated
             // into the query string (only op/value are parameterized).
             let safe_field = FilterExpression::sanitize_field_name(field);
-            let json_path = format!("payload->>'{safe_field}'");
-            pg_comparison_to_sql(&json_path, op, value, counter)
+            pg_comparison_to_sql(&safe_field, op, value, counter)
         }
     }
 }
 
 /// Convert a single comparison to PostgreSQL SQL.
+///
+/// `safe_field` is the already-sanitized payload key. Scalar comparisons use the
+/// text-extraction operator `payload->>'field'`; comparisons whose value is a
+/// JSON object/array use the jsonb-extraction operator `payload->'field'` against
+/// a `::jsonb`-cast parameter so that structural (whitespace/key-order
+/// insensitive) equality is performed. This is required because payload values
+/// like `scope` persist as nested JSON objects (e.g. `{"project":"foo"}`) and
+/// `->>` would stringify them with PostgreSQL's own spacing, never matching a
+/// compact serialized literal.
 #[cfg(feature = "pgvector")]
 fn pg_comparison_to_sql(
-    json_path: &str,
+    safe_field: &str,
     op: &CompareOp,
     value: &Value,
     counter: &mut PgParamCounter,
 ) -> (String, Vec<Value>) {
+    let json_text = format!("payload->>'{safe_field}'");
+    let json_obj = format!("payload->'{safe_field}'");
     match op {
         CompareOp::Eq => {
             let p = counter.next_placeholder();
-            (format!("{json_path} = {p}"), vec![value.clone()])
+            if value_is_json_structure(value) {
+                (format!("{json_obj} = {p}::jsonb"), vec![value.clone()])
+            } else {
+                (format!("{json_text} = {p}"), vec![value.clone()])
+            }
         }
         CompareOp::Ne => {
             let p = counter.next_placeholder();
-            (format!("{json_path} != {p}"), vec![value.clone()])
+            if value_is_json_structure(value) {
+                (format!("{json_obj} IS DISTINCT FROM {p}::jsonb"), vec![value.clone()])
+            } else {
+                (format!("{json_text} != {p}"), vec![value.clone()])
+            }
         }
         CompareOp::Gt => {
             let p = counter.next_placeholder();
-            (format!("{json_path} > {p}"), vec![value.clone()])
+            (format!("{json_text} > {p}"), vec![value.clone()])
         }
         CompareOp::Gte => {
             let p = counter.next_placeholder();
-            (format!("{json_path} >= {p}"), vec![value.clone()])
+            (format!("{json_text} >= {p}"), vec![value.clone()])
         }
         CompareOp::Lt => {
             let p = counter.next_placeholder();
-            (format!("{json_path} < {p}"), vec![value.clone()])
+            (format!("{json_text} < {p}"), vec![value.clone()])
         }
         CompareOp::Lte => {
             let p = counter.next_placeholder();
-            (format!("{json_path} <= {p}"), vec![value.clone()])
+            (format!("{json_text} <= {p}"), vec![value.clone()])
         }
         CompareOp::In => {
             if let Value::Array(arr) = value {
                 if arr.is_empty() {
                     return ("1=0".to_string(), vec![]);
                 }
-                let placeholders: Vec<String> =
-                    arr.iter().map(|_| counter.next_placeholder()).collect();
-                (
-                    format!("{json_path} IN ({})", placeholders.join(", ")),
-                    arr.clone(),
-                )
+                // Each element is matched independently so object-valued elements
+                // use the jsonb-extraction path while scalars use text extraction.
+                let mut clauses = Vec::with_capacity(arr.len());
+                let mut params = Vec::with_capacity(arr.len());
+                for elem in arr {
+                    let p = counter.next_placeholder();
+                    if value_is_json_structure(elem) {
+                        clauses.push(format!("{json_obj} = {p}::jsonb"));
+                    } else {
+                        clauses.push(format!("{json_text} = {p}"));
+                    }
+                    params.push(elem.clone());
+                }
+                (format!("({})", clauses.join(" OR ")), params)
             } else {
                 ("1=0".to_string(), vec![])
             }
@@ -147,12 +173,18 @@ fn pg_comparison_to_sql(
                 if arr.is_empty() {
                     return ("1=1".to_string(), vec![]);
                 }
-                let placeholders: Vec<String> =
-                    arr.iter().map(|_| counter.next_placeholder()).collect();
-                (
-                    format!("{json_path} NOT IN ({})", placeholders.join(", ")),
-                    arr.clone(),
-                )
+                let mut clauses = Vec::with_capacity(arr.len());
+                let mut params = Vec::with_capacity(arr.len());
+                for elem in arr {
+                    let p = counter.next_placeholder();
+                    if value_is_json_structure(elem) {
+                        clauses.push(format!("{json_obj} IS DISTINCT FROM {p}::jsonb"));
+                    } else {
+                        clauses.push(format!("{json_text} != {p}"));
+                    }
+                    params.push(elem.clone());
+                }
+                (format!("({})", clauses.join(" AND ")), params)
             } else {
                 ("1=1".to_string(), vec![])
             }
@@ -161,7 +193,7 @@ fn pg_comparison_to_sql(
             if let Value::String(s) = value {
                 let p = counter.next_placeholder();
                 (
-                    format!("{json_path} LIKE {p}"),
+                    format!("{json_text} LIKE {p}"),
                     vec![Value::String(format!("%{s}%"))],
                 )
             } else {
@@ -172,7 +204,7 @@ fn pg_comparison_to_sql(
             if let Value::String(s) = value {
                 let p = counter.next_placeholder();
                 (
-                    format!("{json_path} ILIKE {p}"),
+                    format!("{json_text} ILIKE {p}"),
                     vec![Value::String(format!("%{s}%"))],
                 )
             } else {
@@ -180,6 +212,13 @@ fn pg_comparison_to_sql(
             }
         }
     }
+}
+
+/// Returns `true` when a filter value is a JSON object or array — i.e. a value
+/// whose textual representation differs between a compact serialized literal and
+/// a SQL backend's native JSON formatting, requiring structural comparison.
+fn value_is_json_structure(value: &Value) -> bool {
+    matches!(value, Value::Object(_) | Value::Array(_))
 }
 
 // ---------------------------------------------------------------------------
@@ -226,36 +265,65 @@ pub(crate) fn filter_to_mysql_sql(filter: &FilterExpression) -> (String, Vec<Val
             // Defense-in-depth against SQL injection: the field name is interpolated
             // into the query string (only op/value are parameterized).
             let safe_field = FilterExpression::sanitize_field_name(field);
-            let json_path = format!("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.{safe_field}'))");
-            mysql_comparison_to_sql(&json_path, op, value)
+            mysql_comparison_to_sql(&safe_field, op, value)
         }
     }
 }
 
 /// Convert a single comparison to MySQL SQL.
+///
+/// Scalar comparisons unwrap the extracted JSON scalar via `JSON_UNQUOTE` and
+/// compare it as text. Comparisons whose value is a JSON object/array instead
+/// compare the raw `JSON_EXTRACT` result against `CAST(? AS JSON)`, which yields
+/// structural (whitespace/key-order insensitive) JSON equality. Without this the
+/// object would be stringified with MySQL's own JSON spacing and never match a
+/// compact serialized literal — e.g. a `scope` filter of `{"project":"foo"}`.
 #[cfg(feature = "azure-mysql")]
 fn mysql_comparison_to_sql(
-    json_path: &str,
+    safe_field: &str,
     op: &CompareOp,
     value: &Value,
 ) -> (String, Vec<Value>) {
+    let json_text = format!("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.{safe_field}'))");
+    let json_raw = format!("JSON_EXTRACT(payload, '$.{safe_field}')");
     match op {
-        CompareOp::Eq => (format!("{json_path} = ?"), vec![value.clone()]),
-        CompareOp::Ne => (format!("{json_path} != ?"), vec![value.clone()]),
-        CompareOp::Gt => (format!("{json_path} > ?"), vec![value.clone()]),
-        CompareOp::Gte => (format!("{json_path} >= ?"), vec![value.clone()]),
-        CompareOp::Lt => (format!("{json_path} < ?"), vec![value.clone()]),
-        CompareOp::Lte => (format!("{json_path} <= ?"), vec![value.clone()]),
+        CompareOp::Eq => {
+            if value_is_json_structure(value) {
+                (format!("{json_raw} = CAST(? AS JSON)"), vec![value.clone()])
+            } else {
+                (format!("{json_text} = ?"), vec![value.clone()])
+            }
+        }
+        CompareOp::Ne => {
+            if value_is_json_structure(value) {
+                (
+                    format!("NOT ({json_raw} <=> CAST(? AS JSON))"),
+                    vec![value.clone()],
+                )
+            } else {
+                (format!("{json_text} != ?"), vec![value.clone()])
+            }
+        }
+        CompareOp::Gt => (format!("{json_text} > ?"), vec![value.clone()]),
+        CompareOp::Gte => (format!("{json_text} >= ?"), vec![value.clone()]),
+        CompareOp::Lt => (format!("{json_text} < ?"), vec![value.clone()]),
+        CompareOp::Lte => (format!("{json_text} <= ?"), vec![value.clone()]),
         CompareOp::In => {
             if let Value::Array(arr) = value {
                 if arr.is_empty() {
                     return ("1=0".to_string(), vec![]);
                 }
-                let placeholders: Vec<&str> = arr.iter().map(|_| "?").collect();
-                (
-                    format!("{json_path} IN ({})", placeholders.join(", ")),
-                    arr.clone(),
-                )
+                // Match each element independently so object-valued elements use
+                // the structural JSON path while scalars use text comparison.
+                let mut clauses = Vec::with_capacity(arr.len());
+                for elem in arr {
+                    if value_is_json_structure(elem) {
+                        clauses.push(format!("{json_raw} = CAST(? AS JSON)"));
+                    } else {
+                        clauses.push(format!("{json_text} = ?"));
+                    }
+                }
+                (format!("({})", clauses.join(" OR ")), arr.clone())
             } else {
                 ("1=0".to_string(), vec![])
             }
@@ -265,11 +333,15 @@ fn mysql_comparison_to_sql(
                 if arr.is_empty() {
                     return ("1=1".to_string(), vec![]);
                 }
-                let placeholders: Vec<&str> = arr.iter().map(|_| "?").collect();
-                (
-                    format!("{json_path} NOT IN ({})", placeholders.join(", ")),
-                    arr.clone(),
-                )
+                let mut clauses = Vec::with_capacity(arr.len());
+                for elem in arr {
+                    if value_is_json_structure(elem) {
+                        clauses.push(format!("NOT ({json_raw} <=> CAST(? AS JSON))"));
+                    } else {
+                        clauses.push(format!("{json_text} != ?"));
+                    }
+                }
+                (format!("({})", clauses.join(" AND ")), arr.clone())
             } else {
                 ("1=1".to_string(), vec![])
             }
@@ -277,7 +349,7 @@ fn mysql_comparison_to_sql(
         CompareOp::Contains => {
             if let Value::String(s) = value {
                 (
-                    format!("{json_path} LIKE ?"),
+                    format!("{json_text} LIKE ?"),
                     vec![Value::String(format!("%{s}%"))],
                 )
             } else {
@@ -287,7 +359,7 @@ fn mysql_comparison_to_sql(
         CompareOp::IContains => {
             if let Value::String(s) = value {
                 (
-                    format!("LOWER({json_path}) LIKE LOWER(?)"),
+                    format!("LOWER({json_text}) LIKE LOWER(?)"),
                     vec![Value::String(format!("%{s}%"))],
                 )
             } else {
@@ -390,6 +462,85 @@ mod tests {
         assert!(!sql.contains("')"));
     }
 
+    // Object-valued Eq must extract the field as jsonb (`->`) and compare
+    // against a `::jsonb`-cast parameter, otherwise a scope payload object like
+    // `{"project":"foo"}` is never matched (text `->>` stringifies with the
+    // server's own spacing). Regression guard for scoped-search degradation.
+    #[cfg(feature = "pgvector")]
+    #[test]
+    fn test_pg_filter_object_eq_uses_jsonb() {
+        let mut counter = PgParamCounter::new();
+        let scope_obj = serde_json::json!({ "project": "foo" });
+        let filter = FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::Eq,
+            value: scope_obj.clone(),
+        };
+        let (sql, params) = filter_to_pg_sql(&filter, &mut counter);
+        assert_eq!(sql, "payload->'scope' = $1::jsonb");
+        assert_eq!(params, vec![scope_obj]);
+        // Scalar Eq must remain on the text path.
+        let mut counter = PgParamCounter::new();
+        let scalar = FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::Eq,
+            value: Value::String("global".to_string()),
+        };
+        let (sql, _) = filter_to_pg_sql(&scalar, &mut counter);
+        assert_eq!(sql, "payload->>'scope' = $1");
+    }
+
+    // The scope union (project ∪ global) is emitted as an OR of an object Eq and
+    // a string Eq: the object arm must take the jsonb path, the string arm the
+    // text path, with correctly ordered placeholders/params.
+    #[cfg(feature = "pgvector")]
+    #[test]
+    fn test_pg_filter_scope_union_or() {
+        let mut counter = PgParamCounter::new();
+        let scope_obj = serde_json::json!({ "project": "foo" });
+        let filter = FilterExpression::Or(vec![
+            FilterExpression::Comparison {
+                field: "scope".to_string(),
+                op: CompareOp::Eq,
+                value: scope_obj.clone(),
+            },
+            FilterExpression::Comparison {
+                field: "scope".to_string(),
+                op: CompareOp::Eq,
+                value: Value::String("global".to_string()),
+            },
+        ]);
+        let (sql, params) = filter_to_pg_sql(&filter, &mut counter);
+        assert_eq!(
+            sql,
+            "(payload->'scope' = $1::jsonb OR payload->>'scope' = $2)"
+        );
+        assert_eq!(
+            params,
+            vec![scope_obj, Value::String("global".to_string())]
+        );
+    }
+
+    // Object-valued In matches each element with the appropriate path.
+    #[cfg(feature = "pgvector")]
+    #[test]
+    fn test_pg_filter_object_in() {
+        let mut counter = PgParamCounter::new();
+        let a = serde_json::json!({ "project": "foo" });
+        let b = serde_json::json!({ "team": "bar" });
+        let filter = FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::In,
+            value: Value::Array(vec![a.clone(), b.clone()]),
+        };
+        let (sql, params) = filter_to_pg_sql(&filter, &mut counter);
+        assert_eq!(
+            sql,
+            "(payload->'scope' = $1::jsonb OR payload->'scope' = $2::jsonb)"
+        );
+        assert_eq!(params, vec![a, b]);
+    }
+
     #[test]
     fn test_pg_filter_and() {
         let mut counter = PgParamCounter::new();
@@ -464,6 +615,82 @@ mod tests {
         let (sql, params) = filter_to_mysql_sql(&filter);
         assert!(sql.starts_with("NOT ("));
         assert_eq!(params.len(), 1);
+    }
+
+    // Object-valued Eq must compare the raw JSON_EXTRACT against CAST(? AS JSON)
+    // for structural equality; scalar Eq keeps the JSON_UNQUOTE text path.
+    #[cfg(feature = "azure-mysql")]
+    #[test]
+    fn test_mysql_filter_object_eq_uses_json_cast() {
+        let scope_obj = serde_json::json!({ "project": "foo" });
+        let filter = FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::Eq,
+            value: scope_obj.clone(),
+        };
+        let (sql, params) = filter_to_mysql_sql(&filter);
+        assert_eq!(
+            sql,
+            "JSON_EXTRACT(payload, '$.scope') = CAST(? AS JSON)"
+        );
+        assert_eq!(params, vec![scope_obj]);
+        // Scalar Eq stays on the text path.
+        let scalar = FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::Eq,
+            value: Value::String("global".to_string()),
+        };
+        let (sql, _) = filter_to_mysql_sql(&scalar);
+        assert_eq!(sql, "JSON_UNQUOTE(JSON_EXTRACT(payload, '$.scope')) = ?");
+    }
+
+    // Scope union (object Eq OR string Eq) yields one structural arm and one
+    // text arm, params in order.
+    #[cfg(feature = "azure-mysql")]
+    #[test]
+    fn test_mysql_filter_scope_union_or() {
+        let scope_obj = serde_json::json!({ "project": "foo" });
+        let filter = FilterExpression::Or(vec![
+            FilterExpression::Comparison {
+                field: "scope".to_string(),
+                op: CompareOp::Eq,
+                value: scope_obj.clone(),
+            },
+            FilterExpression::Comparison {
+                field: "scope".to_string(),
+                op: CompareOp::Eq,
+                value: Value::String("global".to_string()),
+            },
+        ]);
+        let (sql, params) = filter_to_mysql_sql(&filter);
+        assert_eq!(
+            sql,
+            "(JSON_EXTRACT(payload, '$.scope') = CAST(? AS JSON) OR \
+             JSON_UNQUOTE(JSON_EXTRACT(payload, '$.scope')) = ?)"
+        );
+        assert_eq!(
+            params,
+            vec![scope_obj, Value::String("global".to_string())]
+        );
+    }
+
+    #[cfg(feature = "azure-mysql")]
+    #[test]
+    fn test_mysql_filter_object_in() {
+        let a = serde_json::json!({ "project": "foo" });
+        let b = serde_json::json!({ "team": "bar" });
+        let filter = FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::In,
+            value: Value::Array(vec![a.clone(), b.clone()]),
+        };
+        let (sql, params) = filter_to_mysql_sql(&filter);
+        assert_eq!(
+            sql,
+            "(JSON_EXTRACT(payload, '$.scope') = CAST(? AS JSON) OR \
+             JSON_EXTRACT(payload, '$.scope') = CAST(? AS JSON))"
+        );
+        assert_eq!(params, vec![a, b]);
     }
 
     #[test]

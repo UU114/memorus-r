@@ -8,6 +8,15 @@ pub mod error;
 pub mod handlers;
 pub mod models;
 
+/// Re-export of the HTTP header types the CORS allow-list is validated against.
+///
+/// Exposed so callers (e.g. the CLI's `--cors-origins` parser) validate origins
+/// with the exact same [`HeaderValue`] parser the CORS layer uses, keeping the
+/// fail-closed check and the layer construction in lockstep.
+pub mod http {
+    pub use axum::http::HeaderValue;
+}
+
 use std::sync::Arc;
 
 use axum::http::HeaderValue;
@@ -86,10 +95,12 @@ pub fn create_router(state: AppState) -> Router {
 /// Build the CORS layer from the configured allow-list.
 ///
 /// `None` yields a permissive layer (any origin). `Some(origins)` restricts
-/// CORS to exactly those origins; entries that fail to parse as a valid
-/// HTTP header value are skipped (with a warning). If every supplied origin is
-/// invalid, the layer falls back to permissive so the server stays usable
-/// while surfacing the misconfiguration via logs.
+/// CORS to exactly those origins. The allow-list is validated up front by the
+/// CLI (`parse_cors_origins`, which refuses to start on a malformed entry), so
+/// every entry here is expected to parse. Fail-closed: an entry that still
+/// fails to parse is dropped (it cannot be honoured), and a non-empty list that
+/// produces zero usable origins yields a deny-all layer rather than silently
+/// reverting to permissive — a restrictive allow-list must never widen open.
 fn build_cors_layer(origins: Option<&[String]>) -> CorsLayer {
     match origins {
         None => CorsLayer::permissive(),
@@ -99,17 +110,20 @@ fn build_cors_layer(origins: Option<&[String]>) -> CorsLayer {
                 .filter_map(|o| match HeaderValue::from_str(o) {
                     Ok(hv) => Some(hv),
                     Err(e) => {
-                        tracing::warn!("Ignoring invalid CORS origin {o:?}: {e}");
+                        tracing::warn!("Dropping invalid CORS origin {o:?}: {e}");
                         None
                     }
                 })
                 .collect();
 
             if parsed.is_empty() {
+                // Fail-closed: a configured-but-unusable allow-list denies all
+                // cross-origin requests instead of degrading to permissive.
                 tracing::warn!(
-                    "No valid CORS origins parsed from allow-list; falling back to permissive"
+                    "Configured CORS allow-list produced no usable origins; denying all \
+                     cross-origin requests"
                 );
-                CorsLayer::permissive()
+                CorsLayer::new().allow_origin(AllowOrigin::list(Vec::<HeaderValue>::new()))
             } else {
                 tracing::info!("CORS restricted to {} configured origin(s)", parsed.len());
                 CorsLayer::new().allow_origin(AllowOrigin::list(parsed))

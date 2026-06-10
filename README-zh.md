@@ -62,9 +62,10 @@ ACE（Adaptive Cognitive Engine，自适应认知引擎）是 memorus-r 区别�
 | 4 | Distill（提炼） | 将候选内容压缩为简洁、规范的条目形式 |
 
 **三种运行模式：**
-- `Rules` — 完全本地，零 LLM 调用，确定性，速度最快
+- `Rules` — 完全本地，零 LLM 调用，确定性，速度最快。**默认即此模式**；基于
+  LLM 的蒸馏需显式开启。
 - `Llm` — LLM 驱动，适合复杂或模糊内容
-- `Hybrid` — 规则优先，LLM 补充规则遗漏部分（推荐默认）
+- `Hybrid` — 规则优先，LLM 补充规则遗漏部分
 
 每个阶段均可配置：评分阈值、最大条目长度、代码行数上限、自定义隐私规则、LLM 超时时间。
 
@@ -77,7 +78,7 @@ ACE（Adaptive Cognitive Engine，自适应认知引擎）是 memorus-r 区别�
 **工作原理：**
 - 基于向量嵌入的余弦相似度（主方法）
 - Jaccard 词元重叠（嵌入不可用时的回退方案）
-- 可配置的 `dedup_threshold`（默认 0.80）和 `skip_threshold`（默认 0.95）
+- 可配置的 `dedup_threshold`（默认 0.90）和 `skip_threshold`（默认 0.95）
 - 对语义相关但相互矛盾的条目进行冲突检测（例如"偏好 Python" vs. "偏好 Rust"）
 
 **为什么重要：** 没有 Curator，长期运行的 Agent 会积累数千条近似重复的记忆。Curator 保持知识库精简且一致。
@@ -126,6 +127,22 @@ score = (keyword_weight × (L1+L2+L3)) + (semantic_weight × L4) + recency_boost
 - **可配置权重** — 按使用场景调节关键词/语义的权重平衡（默认 0.6/0.4）
 
 **为什么重要：** 纯向量搜索会遗漏精确匹配查询；纯关键词搜索会遗漏语义相似的表达。4 层混合方案持续优于任何单一方法 — 尤其对短查询或领域专有术语。
+
+---
+
+## 行为说明
+
+在依赖以下默认值与行为前，请先了解：
+
+- **Reflector 默认 `Rules`** — 完全本地，零 LLM 调用。`Hybrid`/`Llm` 需显式开启
+  （且需配置 LLM 提供方才能真正蒸馏）。
+- **`add` 走 fail-closed 净化器。** ACE 路径（Sanitize → Reflect → Curate）与
+  直接路径（带锚点的 add / 未挂接 ingest 流水线）都会在落盘前净化；净化器报错
+  会丢弃本次写入，绝不落盘原始内容。ACE 路径上 `infer` 标志被忽略（Reflector
+  取代 LLM 事实抽取）。
+- **`search` 在返回请求 scope 的同时也返回 `global` 记忆**（scope 过滤为二者并
+  集），将分数归一到 `[0, 1]`，并对返回的条目递增 recall 计数，使常用知识抵抗
+  衰减。
 
 ---
 
@@ -423,7 +440,7 @@ api_key = "${OPENAI_API_KEY}"
 model = "text-embedding-3-small"
 
 [ace.reflector]
-mode = "hybrid"           # "rules" | "llm" | "hybrid"
+mode = "rules"            # "rules"（默认）| "llm" | "hybrid"
 score_threshold = 30
 max_content_len = 500
 

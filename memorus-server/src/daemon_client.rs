@@ -113,8 +113,14 @@ impl DaemonClient {
                     })
             }
             ClientMode::Direct => {
-                debug!("recall (direct mode): query={query}, top_k={top_k}");
-                Ok(serde_json::json!({"results": []}))
+                // Direct mode has no in-process recall engine wired, so it
+                // cannot run a real search. Returning an empty result set would
+                // be a silent no-op that hides the missing capability; surface
+                // an explicit error instead.
+                debug!("recall (direct mode): query={query}, top_k={top_k} — unavailable");
+                Err(DaemonError::NotAvailable(
+                    "recall is unavailable in direct mode (daemon not running)".to_string(),
+                ))
             }
         }
     }
@@ -243,10 +249,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_direct_mode_recall() {
+    async fn test_direct_mode_recall_is_explicit_error() {
+        // Direct mode cannot run a real recall; it must fail explicitly rather
+        // than silently returning an empty result set.
         let client = DaemonClient::direct();
-        let result = client.recall("test query", 5).await.unwrap();
-        assert_eq!(result, serde_json::json!({"results": []}));
+        let err = client.recall("test query", 5).await.unwrap_err();
+        assert!(matches!(err, DaemonError::NotAvailable(_)));
     }
 
     #[tokio::test]
@@ -276,10 +284,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_direct_mode_recall_empty_query() {
+    async fn test_direct_mode_recall_empty_query_is_error() {
         let client = DaemonClient::direct();
-        let result = client.recall("", 0).await.unwrap();
-        assert_eq!(result, serde_json::json!({"results": []}));
+        let err = client.recall("", 0).await.unwrap_err();
+        assert!(matches!(err, DaemonError::NotAvailable(_)));
     }
 
     #[tokio::test]

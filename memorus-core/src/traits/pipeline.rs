@@ -49,6 +49,18 @@ pub trait IngestPipeline: Send + Sync {
         existing: &[BulletMetadata],
         scope: &Scope,
     ) -> Result<IngestOutcome>;
+
+    /// Run ONLY the sanitize stage and return the cleaned content.
+    ///
+    /// The direct add path (caller-supplied anchors, or `infer` extraction)
+    /// bypasses [`process`](Self::process), so it would otherwise persist raw
+    /// content with no PII redaction. This seam lets that path run the same
+    /// fail-closed sanitize gate: an `Err` here MUST abort the add before any
+    /// persistence, identical to the `process` contract. The default impl is a
+    /// pass-through so non-sanitizing pipelines stay opt-in.
+    fn sanitize(&self, content: &str) -> Result<String> {
+        Ok(content.to_string())
+    }
 }
 
 /// Options for a single ranking pass through the search pipeline.

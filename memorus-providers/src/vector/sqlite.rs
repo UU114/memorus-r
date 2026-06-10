@@ -1377,4 +1377,88 @@ mod tests {
             &Value::String("B".to_string())
         );
     }
+
+    // End-to-end proof that an object-valued scope Eq predicate matches a record
+    // whose payload persists `scope` as a nested JSON object (the shape written
+    // by `bullet_to_payload`: Project -> {"project":"..."}, Global -> "global").
+    #[tokio::test]
+    async fn test_search_object_scope_filter_e2e() {
+        let config = make_memory_config();
+        let store = SqliteVectorStore::new(&config).unwrap();
+        store.create_col("scopecol", 2).await.unwrap();
+
+        let project_scope = serde_json::json!({ "project": "demo" });
+        let global_scope = Value::String("global".to_string());
+
+        let payloads: Vec<Payload> = vec![
+            {
+                let mut p = Payload::new();
+                p.insert("id".to_string(), Value::String("proj".to_string()));
+                p.insert("scope".to_string(), project_scope.clone());
+                p
+            },
+            {
+                let mut p = Payload::new();
+                p.insert("id".to_string(), Value::String("glob".to_string()));
+                p.insert("scope".to_string(), global_scope.clone());
+                p
+            },
+        ];
+        let vecs = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+        store.insert("scopecol", &vecs, &payloads).await.unwrap();
+
+        // Project-scoped union filter: scope == {"project":"demo"} OR scope == "global".
+        let union = FilterExpression::Or(vec![
+            FilterExpression::Comparison {
+                field: "scope".to_string(),
+                op: CompareOp::Eq,
+                value: project_scope.clone(),
+            },
+            FilterExpression::Comparison {
+                field: "scope".to_string(),
+                op: CompareOp::Eq,
+                value: global_scope.clone(),
+            },
+        ]);
+        let union_results = store
+            .search("scopecol", &[1.0, 0.0], 10, Some(&union))
+            .await
+            .unwrap();
+        // Both the project record and the global record are reachable.
+        assert_eq!(union_results.len(), 2);
+        assert!(union_results
+            .iter()
+            .any(|r| r.payload.get("scope") == Some(&project_scope)));
+        assert!(union_results
+            .iter()
+            .any(|r| r.payload.get("scope") == Some(&global_scope)));
+
+        // Project-only object Eq must match the project record specifically,
+        // proving the object-valued predicate is not silently degrading to no-match.
+        let proj_only = FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::Eq,
+            value: project_scope.clone(),
+        };
+        let proj_results = store
+            .search("scopecol", &[1.0, 0.0], 10, Some(&proj_only))
+            .await
+            .unwrap();
+        assert_eq!(proj_results.len(), 1);
+        assert_eq!(proj_results[0].payload.get("scope"), Some(&project_scope));
+
+        // Global-only string Eq must NOT return the project record (union is
+        // one-directional and applied above; faithful Eq excludes project here).
+        let global_only = FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::Eq,
+            value: global_scope.clone(),
+        };
+        let global_results = store
+            .search("scopecol", &[1.0, 0.0], 10, Some(&global_only))
+            .await
+            .unwrap();
+        assert_eq!(global_results.len(), 1);
+        assert_eq!(global_results[0].payload.get("scope"), Some(&global_scope));
+    }
 }

@@ -338,7 +338,7 @@ mod tests {
         assert!(resp.is_some());
         let resp = resp.unwrap();
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
 
         // Verify all tools have name, description, inputSchema
         for tool in tools {
@@ -453,7 +453,7 @@ mod tests {
             .handle_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .await
             .unwrap();
-        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 9);
 
         // 4. tools/call (add_memory)
         let msg = json!({

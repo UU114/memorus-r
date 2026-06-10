@@ -335,6 +335,19 @@ impl MemoryCrudEngine {
 
     /// Direct (non-ACE) add path: LLM-infer or raw, one row per fact.
     async fn add_direct(&self, content: &str, opts: AddOptions) -> Result<AddResult> {
+        // Fail-closed sanitize gate. The direct path is taken when anchors were
+        // supplied (e.g. `add_with_anchors`) or no ingest pipeline is attached;
+        // in the former case `process`'s sanitize stage is bypassed, so we run
+        // the same pipeline's sanitizer here. `?` aborts before any persistence
+        // — a sanitizer failure can never leak raw content. When no pipeline is
+        // attached (ACE disabled) there is nothing to sanitize and the content
+        // passes through unchanged, preserving the pre-ACE behavior.
+        let sanitized = match self.ingest_pipeline.as_ref() {
+            Some(pipeline) => pipeline.sanitize(content)?,
+            None => content.to_string(),
+        };
+        let content = sanitized.as_str();
+
         // Determine facts to store: either LLM-extracted or raw content
         let facts = if opts.infer {
             self.extract_facts(content).await
@@ -2431,6 +2444,103 @@ mod tests {
         // Without LLM, infer=true falls back to storing raw content
         assert_eq!(result.results.len(), 1);
         assert_eq!(result.results[0].memory, "Raw content");
+    }
+
+    // -----------------------------------------------------------------------
+    // 1b. add_with_anchors sanitize gate (direct path must not bypass it)
+    // -----------------------------------------------------------------------
+
+    /// Test ingest pipeline whose `sanitize` replaces a secret marker. `process`
+    /// is never exercised on the anchors path (anchors ⇒ direct add), so only
+    /// the sanitize seam matters here.
+    struct RedactingPipeline;
+
+    #[async_trait::async_trait]
+    impl crate::traits::pipeline::IngestPipeline for RedactingPipeline {
+        async fn process(
+            &self,
+            _content: &str,
+            _existing: &[BulletMetadata],
+            _scope: &Scope,
+        ) -> Result<crate::traits::pipeline::IngestOutcome> {
+            Ok(crate::traits::pipeline::IngestOutcome::default())
+        }
+
+        fn sanitize(&self, content: &str) -> Result<String> {
+            Ok(content.replace("SECRET", "[REDACTED]"))
+        }
+    }
+
+    /// Test ingest pipeline whose `sanitize` always fails (fail-closed probe).
+    struct FailingSanitizerPipeline;
+
+    #[async_trait::async_trait]
+    impl crate::traits::pipeline::IngestPipeline for FailingSanitizerPipeline {
+        async fn process(
+            &self,
+            _content: &str,
+            _existing: &[BulletMetadata],
+            _scope: &Scope,
+        ) -> Result<crate::traits::pipeline::IngestOutcome> {
+            Ok(crate::traits::pipeline::IngestOutcome::default())
+        }
+
+        fn sanitize(&self, _content: &str) -> Result<String> {
+            Err(MemoryError::ConfigError {
+                message: "sanitizer blew up".to_string(),
+            })
+        }
+    }
+
+    fn anchor() -> Anchor {
+        Anchor::new("src/lib.rs", "fn main", Anchor::compute_hash("fn main"), Utc::now())
+    }
+
+    #[tokio::test]
+    async fn test_add_with_anchors_runs_sanitize_gate() {
+        let mut engine = make_engine(true, false);
+        engine.set_pipelines(Some(Arc::new(RedactingPipeline)), None);
+
+        let result = engine
+            .add_with_anchors(
+                "my SECRET value",
+                Some("u"),
+                None,
+                None,
+                None,
+                false,
+                vec![anchor()],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.results.len(), 1);
+        // The persisted memory went through the sanitize seam.
+        assert_eq!(result.results[0].memory, "my [REDACTED] value");
+        assert!(!result.results[0].memory.contains("SECRET"));
+    }
+
+    #[tokio::test]
+    async fn test_add_with_anchors_fail_closed_persists_nothing() {
+        let mut engine = make_engine(true, false);
+        engine.set_pipelines(Some(Arc::new(FailingSanitizerPipeline)), None);
+
+        let err = engine
+            .add_with_anchors(
+                "raw SECRET content",
+                Some("u"),
+                None,
+                None,
+                None,
+                false,
+                vec![anchor()],
+            )
+            .await;
+        assert!(err.is_err(), "sanitizer failure must abort the add");
+
+        // Nothing was persisted: a search/list returns no rows.
+        let all = engine.get_all(Some("u"), None, None, None).await.unwrap();
+        assert!(all.is_empty(), "raw content must not be persisted on sanitize failure");
     }
 
     // -----------------------------------------------------------------------

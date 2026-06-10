@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -87,7 +87,7 @@ impl Memory {
         // When ACE is enabled, wire the ingest + search pipelines so add()
         // distills/sanitizes and search() ranks/reinforces. When disabled,
         // attach nothing (direct add/search preserved, byte-identical).
-        attach_ace_pipelines(&mut inner, &memorus_config);
+        attach_ace_pipelines(&mut inner, &memorus_config)?;
         Ok(Self { inner })
     }
 
@@ -182,6 +182,12 @@ impl Memory {
         // local + team pools), then team-pool knowledge is merged in. Every
         // other scope keeps the pre-existing filter behavior byte-identical.
         if is_team_scope(scope) {
+            // Parse the requested team scope so the merge can re-apply the
+            // (team ∪ global) boundary over the local arm. The local search
+            // itself runs unfiltered (the merge spans local + team pools); scope
+            // filtering happens inside the merge over the reconstructed bullets.
+            let team_scope_parsed =
+                conversions::parse_scope_string(scope.unwrap_or("global"))?;
             let local = self
                 .inner
                 .search(query, limit, filter, threshold, rerank)
@@ -193,6 +199,7 @@ impl Memory {
                 query,
                 top_k,
                 team_pool_path,
+                Some(team_scope_parsed),
             )?;
             return Ok(team::merged_results_to_pylist(py, &merged)?.into_any().unbind());
         }
@@ -749,17 +756,29 @@ pub(crate) fn build_default_verifier(
 /// Build and attach the ACE ingest + search pipelines onto a sync [`RustMemory`]
 /// when `config.ace.enabled`; attach nothing otherwise.
 ///
-/// `AceIngestPipeline::from_config(.., None)` builds a no-LLM reflector (rules /
-/// degraded-hybrid mode); `AceSearchPipeline::from_config` carries the configured
-/// token budget + recall-boost gate. Both slots default to `None` so the
-/// ace-disabled path is byte-identical to the pre-pipeline behavior.
-pub(crate) fn attach_ace_pipelines(inner: &mut RustMemory, config: &MemorusConfig) {
+/// `AceIngestPipeline::try_from_config(.., None)` builds a no-LLM reflector
+/// (rules / degraded-hybrid mode); `AceSearchPipeline::from_config` carries the
+/// configured token budget + recall-boost gate. Both slots default to `None` so
+/// the ace-disabled path is byte-identical to the pre-pipeline behavior. An
+/// invalid `privacy.redaction_patterns` regex returns `PyValueError` (no panic).
+pub(crate) fn attach_ace_pipelines(
+    inner: &mut RustMemory,
+    config: &MemorusConfig,
+) -> PyResult<()> {
     if !config.ace.enabled {
-        return;
+        return Ok(());
     }
-    let ingest: Arc<dyn IngestPipeline> = Arc::new(AceIngestPipeline::from_config(config, None));
+    // Fail-closed: an invalid `privacy.redaction_patterns` regex surfaces as a
+    // clean `PyValueError` at the binding boundary instead of panicking. A
+    // broken user pattern must never silently disable PII redaction nor crash
+    // the interpreter.
+    let ingest: Arc<dyn IngestPipeline> = Arc::new(
+        AceIngestPipeline::try_from_config(config, None)
+            .map_err(|e| PyValueError::new_err(format!("invalid ACE config: {e}")))?,
+    );
     let search: Arc<dyn SearchPipeline> = Arc::new(AceSearchPipeline::from_config(config));
     inner.attach_pipelines(Some(ingest), Some(search));
+    Ok(())
 }
 
 /// Async sibling of [`attach_ace_pipelines`]: wire the same ACE ingest + search
@@ -772,13 +791,18 @@ pub(crate) fn attach_ace_pipelines(inner: &mut RustMemory, config: &MemorusConfi
 pub(crate) fn attach_ace_pipelines_async(
     inner: &mut memorus_core::memory::AsyncMemory,
     config: &MemorusConfig,
-) {
+) -> PyResult<()> {
     if !config.ace.enabled {
-        return;
+        return Ok(());
     }
-    let ingest: Arc<dyn IngestPipeline> = Arc::new(AceIngestPipeline::from_config(config, None));
+    // Fail-closed on invalid user config (see `attach_ace_pipelines`).
+    let ingest: Arc<dyn IngestPipeline> = Arc::new(
+        AceIngestPipeline::try_from_config(config, None)
+            .map_err(|e| PyValueError::new_err(format!("invalid ACE config: {e}")))?,
+    );
     let search: Arc<dyn SearchPipeline> = Arc::new(AceSearchPipeline::from_config(config));
     inner.attach_pipelines(Some(ingest), Some(search));
+    Ok(())
 }
 
 /// Whether the requested scope selects a team pool (`"team:NAME"`).
@@ -1361,6 +1385,33 @@ mod tests {
             assert!(
                 !memories.iter().any(|m| m == "scoped only"),
                 "global search must not surface a project bullet (was: {memories:?})"
+            );
+        });
+    }
+
+    /// Fail-closed: an invalid `privacy.redaction_patterns` regex must surface
+    /// as a clean `PyValueError` from the constructor (no panic) when ACE is
+    /// enabled, since the ingest pipeline can no longer compile the sanitizer.
+    #[test]
+    fn test_binding_invalid_redaction_regex_is_clean_error() {
+        prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let cfg = PyDict::new(py);
+            cfg.set_item("ace_enabled", true).unwrap();
+            let privacy = PyDict::new(py);
+            let patterns = PyList::new(py, ["(unclosed"]).unwrap();
+            privacy.set_item("redaction_patterns", patterns).unwrap();
+            cfg.set_item("privacy", privacy).unwrap();
+
+            let result = Memory::new(Some(cfg.as_any()));
+            assert!(
+                result.is_err(),
+                "invalid redaction regex must fail closed, not build a Memory"
+            );
+            let err = result.err().unwrap();
+            assert!(
+                err.is_instance_of::<PyValueError>(py),
+                "expected PyValueError at the binding boundary, got: {err}"
             );
         });
     }

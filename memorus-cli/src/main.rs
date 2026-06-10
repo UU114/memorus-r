@@ -130,6 +130,10 @@ pub enum Commands {
         #[arg(long)]
         scope: Option<String>,
 
+        /// Filter loaded bullets by user ID (omitted = all users)
+        #[arg(long = "user-id")]
+        user_id: Option<String>,
+
         /// Compute the report without writing anything to the store
         #[arg(long = "dry-run")]
         dry_run: bool,
@@ -499,12 +503,14 @@ mod tests {
                 rehydrate_anchors,
                 stale_only,
                 scope,
+                user_id,
                 dry_run,
                 json,
             } => {
                 assert!(!rehydrate_anchors);
                 assert!(!stale_only);
                 assert!(scope.is_none());
+                assert!(user_id.is_none());
                 assert!(!dry_run);
                 assert!(!json);
             }
@@ -521,6 +527,8 @@ mod tests {
             "--stale-only",
             "--scope",
             "project:foo",
+            "--user-id",
+            "alice",
             "--dry-run",
             "--json",
         ]);
@@ -529,12 +537,14 @@ mod tests {
                 rehydrate_anchors,
                 stale_only,
                 scope,
+                user_id,
                 dry_run,
                 json,
             } => {
                 assert!(rehydrate_anchors);
                 assert!(stale_only);
                 assert_eq!(scope.as_deref(), Some("project:foo"));
+                assert_eq!(user_id.as_deref(), Some("alice"));
                 assert!(dry_run);
                 assert!(json);
             }

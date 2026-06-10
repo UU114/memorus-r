@@ -33,7 +33,9 @@ use pyo3::types::{PyDict, PyList};
 use tokio::runtime::Runtime;
 
 use memorus_core::engine::crud::payload_to_bullet;
+use memorus_core::filter::scope_union_filter;
 use memorus_core::memory::SearchResult;
+use memorus_core::models::Scope;
 
 use memorus_team::git_fallback::GitFallbackStorage;
 use memorus_team::multi_pool::MultiPoolRetriever;
@@ -65,17 +67,35 @@ pub(crate) fn resolve_team_pool_path(team_pool_path: Option<String>) -> PathBuf 
 /// to a full `BulletMetadata` via `payload_to_bullet` (no vector needed). The
 /// bullet's `hash`/`decay_weight`/`tags` therefore survive intact so dedup,
 /// scoring, and conflict resolution behave the same as the native Rust path.
-fn local_results_to_team_results(local: &[SearchResult]) -> Vec<TeamSearchResult> {
+///
+/// When `scope` is `Some`, the reconstructed bullet is filtered through the
+/// core [`scope_union_filter`] (requested project/team ∪ global) BEFORE it is
+/// merged, so a `team:NAME` search does not pull in unrelated project-scoped
+/// local rows. This mirrors the scope semantics core search applies to its own
+/// vector-store filter — the team path previously searched the local store with
+/// no scope filter, leaking out-of-scope local bullets into the merge.
+fn local_results_to_team_results(
+    local: &[SearchResult],
+    scope: Option<&Scope>,
+) -> Vec<TeamSearchResult> {
+    let scope_filter = scope.map(scope_union_filter);
     local
         .iter()
         .filter_map(|r| {
             // `payload_to_bullet` only errors on an unrecoverable payload; skip
             // such a row rather than fail the whole merge (a malformed local hit
             // should not sink a team-scoped search).
-            payload_to_bullet(&r.metadata, &r.id, None)
-                .ok()
-                // Local layer → LocalAuthored provenance, advisory enforcement.
-                .map(|bullet| TeamSearchResult::new(bullet, r.score))
+            let bullet = payload_to_bullet(&r.metadata, &r.id, None).ok()?;
+            // Apply the requested scope (team ∪ global) over the reconstructed
+            // bullet's typed `scope` field so the local arm honors the same
+            // scope boundary as the core vector-store filter.
+            if let Some(f) = &scope_filter {
+                if !f.evaluate(&bullet) {
+                    return None;
+                }
+            }
+            // Local layer → LocalAuthored provenance, advisory enforcement.
+            Some(TeamSearchResult::new(bullet, r.score))
         })
         .collect()
 }
@@ -94,6 +114,7 @@ pub(crate) async fn team_shadow_merge_async(
     query: &str,
     top_k: usize,
     team_pool_path: Option<String>,
+    scope: Option<Scope>,
 ) -> PyResult<Vec<MergedResult>> {
     let pool_path = resolve_team_pool_path(team_pool_path);
 
@@ -110,7 +131,7 @@ pub(crate) async fn team_shadow_merge_async(
     // failed / timed-out backends degrade to empty — never an error.
     let team_backend_results = retriever.search_all(query, top_k).await;
 
-    let local_team_results = local_results_to_team_results(local_results);
+    let local_team_results = local_results_to_team_results(local_results, scope.as_ref());
 
     Ok(shadow_merge(
         &local_team_results,
@@ -130,12 +151,14 @@ pub(crate) fn team_shadow_merge_blocking(
     query: &str,
     top_k: usize,
     team_pool_path: Option<String>,
+    scope: Option<Scope>,
 ) -> PyResult<Vec<MergedResult>> {
     rt.block_on(team_shadow_merge_async(
         local_results,
         query,
         top_k,
         team_pool_path,
+        scope,
     ))
 }
 
@@ -176,4 +199,60 @@ fn merged_result_to_pydict<'py>(
     dict.set_item("source", &merged.source)?;
     dict.set_item("is_mandatory", merged.is_mandatory)?;
     Ok(dict)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use memorus_core::memory::SearchResult;
+    use serde_json::Value;
+    use std::collections::HashMap;
+
+    /// Build a minimal local `SearchResult` whose payload encodes the given
+    /// serialized `scope` value (the form `payload_to_bullet` reads back).
+    fn search_result(id: &str, scope: Value) -> SearchResult {
+        let mut metadata = HashMap::new();
+        metadata.insert("content".to_string(), Value::String(format!("c-{id}")));
+        metadata.insert("scope".to_string(), scope);
+        SearchResult {
+            id: id.to_string(),
+            memory: format!("c-{id}"),
+            score: 1.0,
+            metadata,
+            verified_status: None,
+            trust_score: None,
+            dropped_stale_count: 0,
+        }
+    }
+
+    #[test]
+    fn local_arm_keeps_team_and_global_drops_other_scopes() {
+        // A team:alpha search must keep team:alpha + global local rows and drop
+        // an unrelated project / different-team row (team ∪ global semantics).
+        let local = vec![
+            search_result("a", serde_json::json!({ "team": "alpha" })),
+            search_result("b", Value::String("global".to_string())),
+            search_result("c", serde_json::json!({ "project": "proj" })),
+            search_result("d", serde_json::json!({ "team": "beta" })),
+        ];
+        let scope = Scope::Team("alpha".to_string());
+        let kept = local_results_to_team_results(&local, Some(&scope));
+        let contents: Vec<&str> = kept.iter().map(|r| r.bullet.content.as_str()).collect();
+        assert_eq!(kept.len(), 2, "only team:alpha + global survive, got {contents:?}");
+        assert!(contents.contains(&"c-a"), "team:alpha row kept");
+        assert!(contents.contains(&"c-b"), "global row kept");
+        assert!(!contents.contains(&"c-c"), "unrelated project row dropped");
+        assert!(!contents.contains(&"c-d"), "other-team row dropped");
+    }
+
+    #[test]
+    fn local_arm_without_scope_keeps_everything() {
+        // No scope filter (None) preserves the prior pass-through behavior.
+        let local = vec![
+            search_result("a", serde_json::json!({ "team": "alpha" })),
+            search_result("c", serde_json::json!({ "project": "proj" })),
+        ];
+        let kept = local_results_to_team_results(&local, None);
+        assert_eq!(kept.len(), 2, "unfiltered merge keeps all local rows");
+    }
 }

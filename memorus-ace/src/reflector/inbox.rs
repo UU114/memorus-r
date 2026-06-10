@@ -340,6 +340,32 @@ impl Inbox {
         Ok(count)
     }
 
+    /// Physically remove the given entries from the queue.
+    ///
+    /// Mirrors the Python `Inbox.mark_skipped` (physical-delete semantics): an
+    /// entry the batch analyzer decided not to distill is dropped from the JSONL
+    /// rather than left as a tombstone, so it never re-enters a `claim`. Returns
+    /// the number of entries removed. Matching is by id only (any status),
+    /// matching Python — a skipped turn is gone regardless of where it sat in the
+    /// lifecycle. The dedicated `Skipped` state remains available for callers
+    /// that want a tombstone instead of a delete.
+    pub fn mark_skipped(&self, ids: &[String]) -> Result<usize> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let _g = self.lock.lock().expect("inbox mutex poisoned");
+        let mut entries = self.read_all_locked()?;
+        let id_set: std::collections::HashSet<&String> = ids.iter().collect();
+        let before = entries.len();
+        entries.retain(|e| !id_set.contains(&e.id));
+        let removed = before - entries.len();
+        if removed > 0 {
+            self.rewrite_locked(&entries)?;
+            debug!("Inbox.mark_skipped: {removed} entries removed");
+        }
+        Ok(removed)
+    }
+
     pub fn requeue(&self, ids: &[String]) -> Result<usize> {
         if ids.is_empty() {
             return Ok(0);
@@ -505,6 +531,26 @@ mod tests {
             .unwrap();
         let fresh = Inbox::new(inbox.path.clone(), 7 * 24 * 3600).unwrap();
         assert_eq!(fresh.list_pending().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn mark_skipped_physically_removes_entries() {
+        let dir = tempdir().unwrap();
+        let inbox = build(&dir);
+        seed(&inbox, 3);
+        let all = inbox.list_all().unwrap();
+        let skip_ids = vec![all[0].id.clone(), all[2].id.clone()];
+        let removed = inbox.mark_skipped(&skip_ids).unwrap();
+        assert_eq!(removed, 2);
+        // The skipped entries are gone from disk entirely, not tombstoned.
+        let fresh = Inbox::new(inbox.path.clone(), 7 * 24 * 3600).unwrap();
+        let remaining = fresh.list_all().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, all[1].id);
+        // No Skipped tombstones survive (physical-delete, like Python).
+        assert!(remaining.iter().all(|e| e.status != InboxStatus::Skipped));
+        // Re-skipping already-removed ids is a no-op.
+        assert_eq!(inbox.mark_skipped(&skip_ids).unwrap(), 0);
     }
 
     #[test]

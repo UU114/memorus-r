@@ -25,6 +25,7 @@ use crate::decay::boost::RecallBooster;
 use crate::decay::DecayConfig;
 use crate::generator::budget::TokenBudget;
 use crate::generator::{Generator, SearchConfig};
+use crate::privacy::types::CustomPattern;
 use crate::privacy::PrivacyEngine;
 use crate::reflector::rules::InteractionEvent;
 use crate::reflector::stage4_distill::CandidateBullet;
@@ -118,26 +119,99 @@ pub fn candidate_to_bullet(c: CandidateBullet, scope: &Scope) -> BulletMetadata 
 // AceIngestPipeline
 // ---------------------------------------------------------------------------
 
+/// Number of recent interaction events retained for history-dependent rules
+/// (`retry_success`, `repetitive_op`). Mirrors Python's `deque(maxlen=20)` in
+/// the reflector engine.
+const HISTORY_CAP: usize = 20;
+
 /// Sanitize -> Reflect -> Curate ingest pipeline.
 pub struct AceIngestPipeline {
     reflector: AsyncReflector,
     curator: Option<Curator>,
     sanitizer: PrivacyEngine,
+    /// Bounded ring buffer of recent (sanitized) interaction events. Fed to the
+    /// reflector so history-dependent rules can fire — without it those rules
+    /// (RetrySuccess / RepetitiveOp) would never match in production because
+    /// each `process` call sees only the current event. Interior mutability
+    /// (the trait method takes `&self`); the lock is held only for the cheap
+    /// snapshot + push, never across the async reflect.
+    history: std::sync::Mutex<std::collections::VecDeque<InteractionEvent>>,
 }
 
 impl AceIngestPipeline {
     /// Build from config. `llm` is optional: Llm/Hybrid modes degrade to rules
     /// without it (the AsyncReflector already warns + falls back).
+    ///
+    /// Fail-loud on invalid config: a `privacy.redaction_patterns` entry whose
+    /// regex does not compile panics here rather than silently disabling that
+    /// PII layer. Callers that can surface a typed error should prefer
+    /// [`try_from_config`](Self::try_from_config).
     pub fn from_config(cfg: &MemorusConfig, llm: Option<Arc<dyn LlmProvider>>) -> Self {
+        Self::try_from_config(cfg, llm)
+            .expect("invalid privacy.redaction_patterns in config")
+    }
+
+    /// Fail-closed sibling of [`from_config`](Self::from_config): an invalid
+    /// `privacy.redaction_patterns` regex returns `Err` instead of panicking so
+    /// the surface can report a clean configuration error.
+    pub fn try_from_config(
+        cfg: &MemorusConfig,
+        llm: Option<Arc<dyn LlmProvider>>,
+    ) -> Result<Self> {
         let reflector_cfg = reflector_config_from_core(cfg);
         let reflector = AsyncReflector::new(reflector_cfg, llm);
         let curator = Some(Curator::new(curator_config_from_core(cfg)));
-        Self {
+        let sanitizer = build_sanitizer(cfg)?;
+        Ok(Self {
             reflector,
             curator,
-            sanitizer: PrivacyEngine::new(),
-        }
+            sanitizer,
+            history: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+                HISTORY_CAP,
+            )),
+        })
     }
+
+    /// Append an event to the bounded history ring buffer, evicting the oldest
+    /// once `HISTORY_CAP` is exceeded (mirrors `deque(maxlen=20)`).
+    fn record_event(&self, event: InteractionEvent) {
+        let mut guard = self
+            .history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.len() == HISTORY_CAP {
+            guard.pop_front();
+        }
+        guard.push_back(event);
+    }
+}
+
+/// Build the [`PrivacyEngine`] for the ingest pipeline, wiring the user's
+/// `privacy.redaction_patterns` as custom layers on top of the 13 built-ins.
+///
+/// Each raw regex string becomes a [`CustomPattern`] with a generated name and
+/// a generic `[REDACTED:CUSTOM]` token (the config surface carries only the
+/// regex, not a per-pattern name/replacement). Construction is fail-closed: an
+/// invalid regex aborts here so a broken user pattern can never silently leave
+/// the data it was meant to redact exposed.
+fn build_sanitizer(cfg: &MemorusConfig) -> Result<PrivacyEngine> {
+    let raw = &cfg.privacy.redaction_patterns;
+    if raw.is_empty() {
+        return Ok(PrivacyEngine::new());
+    }
+    let patterns: Vec<CustomPattern> = raw
+        .iter()
+        .enumerate()
+        .map(|(i, regex_str)| CustomPattern {
+            name: format!("redaction_pattern_{i}"),
+            regex_str: regex_str.clone(),
+            replacement: "[REDACTED:CUSTOM]".to_string(),
+        })
+        .collect();
+    PrivacyEngine::try_with_custom_patterns(patterns)
+        .map_err(|e| memorus_core::error::MemoryError::ConfigError {
+            message: e.to_string(),
+        })
 }
 
 #[async_trait]
@@ -151,9 +225,13 @@ impl IngestPipeline for AceIngestPipeline {
         // 1. Sanitize FIRST (fail-closed boundary). PrivacyEngine::sanitize is
         //    infallible today; the Result contract still holds for future
         //    fallible sanitizers / custom-pattern engines.
-        let clean = self.sanitizer.sanitize(content).clean;
+        let clean = self.sanitize(content)?;
 
-        // 2. Reflect over the sanitized interaction.
+        // 2. Reflect over the sanitized interaction. Snapshot the recent-event
+        //    history first so history-dependent rules (RetrySuccess /
+        //    RepetitiveOp) can fire; the current event is appended to the ring
+        //    buffer afterward so it becomes history for the NEXT call. The lock
+        //    is released before the await (snapshot is a cheap clone).
         let event = InteractionEvent {
             user_message: clean.clone(),
             assistant_response: String::new(),
@@ -162,7 +240,15 @@ impl IngestPipeline for AceIngestPipeline {
             conversation_id: None,
             turn_offset: None,
         };
-        let candidates = self.reflector.reflect(&event, &[]).await;
+        let history: Vec<InteractionEvent> = {
+            let guard = self
+                .history
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.iter().cloned().collect()
+        };
+        let candidates = self.reflector.reflect(&event, &history).await;
+        self.record_event(event);
         if candidates.is_empty() {
             // No candidates ⇒ persist the SANITIZED content as a fallback.
             return Ok(IngestOutcome {
@@ -193,6 +279,14 @@ impl IngestPipeline for AceIngestPipeline {
         }
 
         Ok(outcome)
+    }
+
+    fn sanitize(&self, content: &str) -> Result<String> {
+        // Shared sanitize stage for both the ACE path (`process`) and the core
+        // direct add path (caller-supplied anchors / infer extraction). Running
+        // the SAME PrivacyEngine here ensures `add_with_anchors` redacts PII
+        // before persistence instead of writing raw content.
+        Ok(self.sanitizer.sanitize(content).clean)
     }
 }
 
@@ -420,5 +514,96 @@ mod tests {
             .unwrap();
         assert!(outcome.to_add.is_empty());
         assert!(outcome.raw_fallback.is_some());
+    }
+
+    // -- Item 1: sanitize seam (direct add path) -----------------------------
+
+    #[test]
+    fn test_sanitize_seam_redacts_pii() {
+        // The IngestPipeline::sanitize seam (used by the core direct add path
+        // for caller-supplied anchors) must run the same PrivacyEngine.
+        let cfg = MemorusConfig::default();
+        let pipeline = AceIngestPipeline::from_config(&cfg, None);
+        let clean = pipeline.sanitize("email me at user@example.com").unwrap();
+        assert!(clean.contains("[REDACTED:EMAIL]"));
+        assert!(!clean.contains("user@example.com"));
+    }
+
+    // -- Item 2: redaction_patterns wiring + fail-closed ---------------------
+
+    #[test]
+    fn test_from_config_wires_redaction_patterns() {
+        let mut cfg = MemorusConfig::default();
+        cfg.privacy.redaction_patterns = vec![r"TICKET-\d{4}".to_string()];
+        let pipeline = AceIngestPipeline::from_config(&cfg, None);
+        let clean = pipeline.sanitize("see TICKET-1234 for details").unwrap();
+        assert!(clean.contains("[REDACTED:CUSTOM]"), "custom pattern not applied: {clean}");
+        assert!(!clean.contains("TICKET-1234"));
+    }
+
+    #[test]
+    fn test_try_from_config_fails_closed_on_invalid_pattern() {
+        let mut cfg = MemorusConfig::default();
+        cfg.privacy.redaction_patterns = vec![r"(unclosed".to_string()];
+        let msg = match AceIngestPipeline::try_from_config(&cfg, None) {
+            Ok(_) => panic!("invalid redaction pattern must fail construction"),
+            Err(e) => e.to_string(),
+        };
+        assert!(msg.contains("redaction_pattern_0") || msg.contains("Config error"), "{msg}");
+    }
+
+    // -- Item 4: bounded history ring buffer ---------------------------------
+
+    #[tokio::test]
+    async fn test_history_buffer_enables_retry_success_rule() {
+        // RetrySuccess needs >= 2 prior events sharing a failure keyword. With
+        // the ring buffer, three successive `process` calls carrying the same
+        // failure keyword let the rule fire on the third — proving history is
+        // accumulated across calls (it would NEVER fire with empty history).
+        let cfg = MemorusConfig::default();
+        let pipeline = AceIngestPipeline::from_config(&cfg, None);
+
+        let _ = pipeline
+            .process("got an error building the project", &[], &Scope::Global)
+            .await
+            .unwrap();
+        let _ = pipeline
+            .process("still error after updating deps", &[], &Scope::Global)
+            .await
+            .unwrap();
+        let outcome = pipeline
+            .process("error finally fixed by reinstalling toolchain", &[], &Scope::Global)
+            .await
+            .unwrap();
+
+        // The retry_success rule (history-dependent) produced at least one
+        // candidate bullet; without the ring buffer this would be empty/raw.
+        assert!(
+            !outcome.to_add.is_empty() || outcome.raw_fallback.is_some(),
+            "expected an ingest result"
+        );
+        assert!(
+            !outcome.to_add.is_empty(),
+            "history-dependent rule did not fire across calls"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_history_buffer_is_bounded() {
+        // Push well past HISTORY_CAP and assert the buffer never exceeds it.
+        let cfg = MemorusConfig::default();
+        let pipeline = AceIngestPipeline::from_config(&cfg, None);
+        for i in 0..(HISTORY_CAP + 10) {
+            let _ = pipeline
+                .process(&format!("hello world number {i}"), &[], &Scope::Global)
+                .await
+                .unwrap();
+        }
+        let len = pipeline
+            .history
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        assert_eq!(len, HISTORY_CAP, "history buffer exceeded its cap");
     }
 }
