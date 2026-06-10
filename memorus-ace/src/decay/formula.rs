@@ -26,7 +26,10 @@ pub fn calculate_decay_weight(
     let age_days = (now - created_at).num_seconds() as f64 / 86400.0;
 
     // Protection period: fresh bullets keep full weight.
-    if age_days < config.protection_days {
+    // Boundary is inclusive (`<=`): a bullet aged exactly `protection_days`
+    // is still within the declared protection window. Aligned to the Python
+    // engine (`engines/decay/engine.py`), which uses `<=`. Was `<` (exclusive).
+    if age_days <= config.protection_days {
         return 1.0;
     }
 
@@ -60,12 +63,24 @@ mod tests {
 
     #[test]
     fn test_protection_period_boundary() {
-        let config = default_config();
+        let config = default_config(); // protection_days = 7.0
         let now = Utc::now();
-        // Exactly at boundary (6.99 days) — still protected.
+
+        // Just below the boundary (6.99 days) — protected.
         let created_at = now - Duration::seconds((6.99 * 86400.0) as i64);
         let weight = calculate_decay_weight(created_at, now, 0, &config);
         assert!((weight - 1.0).abs() < f64::EPSILON);
+
+        // Exactly at the boundary (7.0 days) — still protected, because the
+        // protection check is inclusive (`<=`). Aligned to the Python engine.
+        let at_boundary = now - Duration::seconds((7.0 * 86400.0) as i64);
+        let weight_at = calculate_decay_weight(at_boundary, now, 0, &config);
+        assert!((weight_at - 1.0).abs() < f64::EPSILON);
+
+        // Just past the boundary (7.01 days) — no longer protected; decay applies.
+        let past = now - Duration::seconds((7.01 * 86400.0) as i64);
+        let weight_past = calculate_decay_weight(past, now, 0, &config);
+        assert!(weight_past < 1.0);
     }
 
     #[test]

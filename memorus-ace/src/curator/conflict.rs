@@ -337,10 +337,10 @@ pub fn count_negations(text: &str) -> usize {
 /// counterpart appears in `text_b` (or vice versa).
 ///
 /// Returns `Some((word_in_a, word_in_b))` on first match, `None` otherwise.
-pub fn find_antonym_pair<'a>(
+pub fn find_antonym_pair(
     text_a: &str,
     text_b: &str,
-) -> Option<(&'a str, &'a str)> {
+) -> Option<(&'static str, &'static str)> {
     let tokens_a: Vec<String> = text_a
         .split_whitespace()
         .map(|t| t.trim_end_matches(|c: char| c.is_ascii_punctuation()).to_string())

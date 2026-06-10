@@ -8,6 +8,10 @@ license.workspace = true
 [dependencies]
 memorus-core = { path = "../memorus-core" }
 memorus-ace = { path = "../memorus-ace" }
+# Persistent VectorStore + embedder backends. Only the always-available
+# sqlite store and the mock embedder are needed for the default-safe path;
+# additional providers can be enabled via features as deployments require.
+memorus-providers = { path = "../memorus-providers", default-features = false, features = ["sqlite"] }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -16,6 +20,7 @@ thiserror.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 dirs = "6"
+subtle = "2.6"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # REST API
@@ -29,3 +34,5 @@ tokio = { version = "1", features = ["full", "test-util"] }
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
+# Serialize a MemorusConfig to a TOML file for the daemon --config test.
+toml = "0.8"

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info};
 
 use crate::daemon::error::{DaemonError, Result};
@@ -205,14 +205,46 @@ mod platform {
 // Re-export platform types
 pub use platform::{IpcListener, IpcStream};
 
-/// Read a single JSON-RPC line from a buffered reader.
+/// Maximum number of bytes accepted for a single JSON-RPC line.
+///
+/// A local client could otherwise send an arbitrarily long line with no
+/// trailing newline, forcing `read_line` to grow its buffer without bound
+/// (a local denial-of-service). 1 MiB is far larger than any legitimate
+/// request and caps heap growth per connection.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Read a single JSON-RPC line (up to and including the trailing `\n`) from a
+/// buffered reader, bounded by [`MAX_LINE_BYTES`].
+///
+/// Unlike [`tokio::io::AsyncBufReadExt::read_line`], this preserves the
+/// line-based protocol (stops at the first `\n`) while refusing to let the
+/// in-memory buffer grow past the cap. A client sending a multi-megabyte line
+/// with no newline is rejected with an IPC error instead of growing the heap
+/// without bound. The remaining buffered bytes stay in the reader so
+/// subsequent requests on the same connection are unaffected.
 pub async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result<String> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
+    // Limit the reader to MAX_LINE_BYTES + 1: `read_until` will never buffer
+    // more than this many bytes, so the heap cannot grow without bound even if
+    // the client never sends a newline. The +1 lets us detect overflow: if we
+    // consume MAX_LINE_BYTES bytes without a terminating '\n', the request is
+    // oversized and rejected.
+    let mut limited = reader.take(MAX_LINE_BYTES as u64 + 1);
+    let mut buf: Vec<u8> = Vec::new();
+    let n = limited.read_until(b'\n', &mut buf).await?;
+
     if n == 0 {
         return Err(DaemonError::ConnectionClosed);
     }
-    Ok(line)
+    // Either we exceeded the cap, or we hit the limited-EOF without a newline:
+    // both indicate an oversized / unterminated line.
+    if buf.len() > MAX_LINE_BYTES {
+        return Err(DaemonError::Ipc(format!(
+            "request line exceeded {MAX_LINE_BYTES} bytes"
+        )));
+    }
+
+    String::from_utf8(buf)
+        .map_err(|_| DaemonError::Ipc("non-UTF8 data on connection".to_string()))
 }
 
 /// Write a single JSON-RPC line to a writer.
@@ -256,5 +288,43 @@ mod tests {
         let path = default_pid_path();
         assert!(path.to_string_lossy().contains("memorus-r"));
         assert!(path.to_string_lossy().contains("daemon.pid"));
+    }
+
+    #[tokio::test]
+    async fn test_read_line_normal() {
+        let data = b"{\"id\":1}\n".to_vec();
+        let mut reader = BufReader::new(&data[..]);
+        let line = read_line(&mut reader).await.unwrap();
+        assert_eq!(line, "{\"id\":1}\n");
+    }
+
+    #[tokio::test]
+    async fn test_read_line_multiple_on_same_reader() {
+        // Two requests on one connection must both be readable line-by-line.
+        let data = b"first\nsecond\n".to_vec();
+        let mut reader = BufReader::new(&data[..]);
+        assert_eq!(read_line(&mut reader).await.unwrap(), "first\n");
+        assert_eq!(read_line(&mut reader).await.unwrap(), "second\n");
+    }
+
+    #[tokio::test]
+    async fn test_read_line_eof_is_connection_closed() {
+        let data: Vec<u8> = Vec::new();
+        let mut reader = BufReader::new(&data[..]);
+        let err = read_line(&mut reader).await.unwrap_err();
+        assert!(matches!(err, DaemonError::ConnectionClosed));
+    }
+
+    #[tokio::test]
+    async fn test_read_line_rejects_oversized_unterminated() {
+        // A line longer than the cap with no newline must be rejected, not
+        // silently grow the buffer.
+        let data = vec![b'a'; MAX_LINE_BYTES + 10];
+        let mut reader = BufReader::new(&data[..]);
+        let err = read_line(&mut reader).await.unwrap_err();
+        match err {
+            DaemonError::Ipc(msg) => assert!(msg.contains("exceeded")),
+            other => panic!("expected Ipc overflow error, got {other:?}"),
+        }
     }
 }

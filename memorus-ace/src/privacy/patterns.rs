@@ -1,4 +1,4 @@
-//! 12-layer PII regex definitions.
+//! 13-layer PII regex definitions.
 //!
 //! Each layer uses `std::sync::LazyLock<Regex>` for one-time compilation.
 //! Layers are ordered from most specific (API keys) to most general (file
@@ -21,9 +21,17 @@ pub(crate) struct PiiLayer {
 // Layer 1: API Keys
 // ---------------------------------------------------------------------------
 
+// UNION with Python `openai_key`/`anthropic_key`/`github_token`/`groq_key`:
+// - `sk-(?:proj-)?[a-zA-Z0-9_\-]{20,}` widens the OpenAI class to include `_`
+//   and `-` and the modern `sk-proj-` prefix (was `[a-zA-Z0-9]`, too narrow).
+// - All four extra GitHub token prefixes (`gho_`/`ghs_`/`ghr_`/`github_pat_`)
+//   are live credential types and were previously missed (only `ghp_`).
+// - GitHub prefixes use `{20,}` (not the hard-coded 36) so longer tokens match.
 pub(crate) static API_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(sk-[a-zA-Z0-9]{20,}|ghp_[a-zA-Z0-9]{36}|sk-ant-[a-zA-Z0-9\-]{20,}|gsk_[a-zA-Z0-9]{20,})")
-        .expect("api_key regex must compile")
+    Regex::new(
+        r"(sk-ant-[a-zA-Z0-9\-]{20,}|sk-(?:proj-)?[a-zA-Z0-9_\-]{20,}|ghp_[a-zA-Z0-9]{20,}|gho_[a-zA-Z0-9]{20,}|ghs_[a-zA-Z0-9]{20,}|ghr_[a-zA-Z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|gsk_[a-zA-Z0-9]{20,})",
+    )
+    .expect("api_key regex must compile")
 });
 
 pub(crate) static API_KEY_LAYER: PiiLayer = PiiLayer {
@@ -57,6 +65,24 @@ pub(crate) static JWT_RE: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) static JWT_LAYER: PiiLayer = PiiLayer {
     name: "jwt",
     replacement: "[REDACTED:JWT]",
+};
+
+// ---------------------------------------------------------------------------
+// Layer 3b: Generic API-key parameters (api_key=, access_token=, ...)
+// ---------------------------------------------------------------------------
+
+// UNION with Python `api_key_param`. Catches keyword-prefixed credentials
+// (`api_key=`, `apikey=`, `api-key=`, `access_token=`, `auth_token=`) that are
+// not bare provider tokens. Stops at whitespace/quote/comma/semicolon so only
+// the value is consumed.
+pub(crate) static API_KEY_PARAM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(api_key|apikey|api-key|access_token|auth_token)\s*[=:]\s*[^\s,;"']+"#)
+        .expect("api_key_param regex must compile")
+});
+
+pub(crate) static API_KEY_PARAM_LAYER: PiiLayer = PiiLayer {
+    name: "api_key_param",
+    replacement: "[REDACTED:API_KEY_PARAM]",
 };
 
 // ---------------------------------------------------------------------------
@@ -133,8 +159,12 @@ pub(crate) static SSN_LAYER: PiiLayer = PiiLayer {
 // Layer 9: Private Key
 // ---------------------------------------------------------------------------
 
+// `(?s)` enables dot-matches-newline so the body (base64 key material spanning
+// many lines) is captured. The `[A-Z ]*` header/footer class covers OPENSSH,
+// PGP, EC, DSA, RSA and plain PRIVATE KEY variants. The non-greedy `.*?` stops
+// at the first matching END line so adjacent blocks are not merged.
 pub(crate) static PRIVATE_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\-\-\-\-\-BEGIN\s+(?:RSA\s+|EC\s+|DSA\s+)?PRIVATE\s+KEY\-\-\-\-\-")
+    Regex::new(r"(?s)-----BEGIN[A-Z ]*PRIVATE KEY-----.*?-----END[A-Z ]*PRIVATE KEY-----")
         .expect("private_key regex must compile")
 });
 
@@ -147,8 +177,10 @@ pub(crate) static PRIVATE_KEY_LAYER: PiiLayer = PiiLayer {
 // Layer 10: Database Connection Strings
 // ---------------------------------------------------------------------------
 
+// UNION with Python `db_url_creds`: add `postgresql` (the `ql` long form) and
+// `amqp` (RabbitMQ) schemes that were previously missed.
 pub(crate) static DB_CONNECTION_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(postgres|mysql|mongodb|redis)://[^\s]+")
+    Regex::new(r"(?i)(postgres(?:ql)?|mysql|mongodb|redis|amqp)://[^\s]+")
         .expect("db_connection regex must compile")
 });
 
@@ -175,8 +207,10 @@ pub(crate) static SECRETS_LAYER: PiiLayer = PiiLayer {
 // Layer 12: File Paths (user home directories)
 // ---------------------------------------------------------------------------
 
+// UNION with Python `win_user_path`: match any drive letter `[A-Z]:\Users\`,
+// not just `C:` (was `C:\\Users\\`).
 pub(crate) static FILE_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(C:\\Users\\|/home/|/Users/)[^\s/\\]+")
+    Regex::new(r"([A-Z]:\\Users\\|/home/|/Users/)[^\s/\\]+")
         .expect("file_path regex must compile")
 });
 
@@ -189,13 +223,14 @@ pub(crate) static FILE_PATH_LAYER: PiiLayer = PiiLayer {
 // All layers in order (for iteration)
 // ---------------------------------------------------------------------------
 
-/// Returns the 12 built-in PII layers as `(regex, layer_info)` pairs,
+/// Returns the 13 built-in PII layers as `(regex, layer_info)` pairs,
 /// ordered from most specific to most general.
 pub(crate) fn builtin_layers() -> Vec<(&'static Regex, &'static PiiLayer)> {
     vec![
         (&*API_KEY_RE, &API_KEY_LAYER),
         (&*OAUTH_TOKEN_RE, &OAUTH_TOKEN_LAYER),
         (&*JWT_RE, &JWT_LAYER),
+        (&*API_KEY_PARAM_RE, &API_KEY_PARAM_LAYER),
         (&*AWS_CREDENTIALS_RE, &AWS_CREDENTIALS_LAYER),
         (&*EMAIL_RE, &EMAIL_LAYER),
         (&*PHONE_RE, &PHONE_LAYER),

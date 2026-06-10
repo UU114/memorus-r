@@ -156,10 +156,13 @@ fn test_curator_dedup_with_existing_memory() {
     // Store them
     let existing: Vec<BulletMetadata> = bullets1.iter().map(candidate_to_bullet).collect();
 
-    // Duplicate interaction -> should detect overlap
+    // Duplicate interaction -> should detect overlap. With the converged
+    // dedup threshold (0.9, up from 0.8), only genuine near-duplicates merge:
+    // the token-overlap similarity of a true repeat must exceed 0.9, so we
+    // replay the SAME interaction rather than a loosely-paraphrased one.
     let event2 = make_event(
-        "I got an error when running cargo build again",
-        "Fix this by updating the dependency version as before",
+        "I got an error when running cargo build",
+        "Fix this by updating the dependency version",
         vec![],
     );
     let bullets2 = reflector.reflect(&event2, &[event1]);

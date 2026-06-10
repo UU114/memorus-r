@@ -141,7 +141,11 @@ fn filter_to_sql(filter: &FilterExpression) -> (String, Vec<Value>) {
             (format!("NOT ({clause})"), params)
         }
         FilterExpression::Comparison { field, op, value } => {
-            let json_path = format!("json_extract(payload, '$.{field}')");
+            // Defense-in-depth against SQL injection: the field name is interpolated
+            // into the query string (only op/value are parameterized), so neutralize
+            // any characters that could break out of the '$.<field>' path literal.
+            let safe_field = FilterExpression::sanitize_field_name(field);
+            let json_path = format!("json_extract(payload, '$.{safe_field}')");
             comparison_to_sql(&json_path, op, value)
         }
     }

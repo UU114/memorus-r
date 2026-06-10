@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::models::BulletMetadata;
+use crate::models::{BulletMetadata, Scope};
 
 // --- FilterExpression enum ---
 
@@ -203,12 +203,70 @@ impl FilterExpression {
         }
         false
     }
+
+    /// Validate that a field name is safe to interpolate into a SQL JSON path
+    /// (`json_extract(payload, '$.<field>')` and the PgVector/MySQL equivalents).
+    ///
+    /// SQL-based vector backends interpolate the field name directly into the
+    /// query string — only the operator and value are parameterized — so an
+    /// unrestricted, caller-supplied field name is a SQL-injection sink. Allow
+    /// only ASCII alphanumerics, `_`, and `.` (the latter for `metadata.<key>`).
+    pub fn is_safe_field_name(field: &str) -> bool {
+        !field.is_empty()
+            && field
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    }
+
+    /// Coerce a field name to the safe character set, replacing every disallowed
+    /// character with `_`. This is the defense-in-depth fallback applied at the
+    /// SQL interpolation sinks; untrusted entry points (the language bindings)
+    /// reject invalid names up front via [`FilterExpression::is_safe_field_name`].
+    pub fn sanitize_field_name(field: &str) -> String {
+        field
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    }
+}
+
+// --- Scope union filter (P0-1) ---
+
+/// Build a [`FilterExpression`] matching bullets in `scope`, where non-Global
+/// scopes also match the Global pool (union semantics).
+///
+/// Locked decision: project search = project ∪ global; team search = team ∪
+/// global (mirrors the ace `generator::scope::should_include` rule and the
+/// Python generator scope filter). `Scope` is externally tagged +
+/// `rename_all = "lowercase"`, so the on-wire payload values are `"global"` /
+/// `{"project":"name"}` / `{"team":"name"}` — exactly what `bullet_to_payload`
+/// writes, so object-valued `Eq` compares correctly in-memory and per backend.
+pub fn scope_union_filter(scope: &Scope) -> FilterExpression {
+    let eq = |v: Value| FilterExpression::Comparison {
+        field: "scope".into(),
+        op: CompareOp::Eq,
+        value: v,
+    };
+    let global = eq(Value::String("global".into()));
+    match scope {
+        Scope::Global => global,
+        other => FilterExpression::Or(vec![
+            eq(serde_json::to_value(other).expect("scope serializes")),
+            global,
+        ]),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::BulletMetadata;
+    use crate::models::{BulletMetadata, Scope};
 
     fn make_test_bullet() -> BulletMetadata {
         let mut b = BulletMetadata::new("test content".to_string());
@@ -713,6 +771,33 @@ mod tests {
     }
 
     #[test]
+    fn test_is_safe_field_name() {
+        // Legitimate field names pass
+        assert!(FilterExpression::is_safe_field_name("user_id"));
+        assert!(FilterExpression::is_safe_field_name("metadata.custom_key"));
+        assert!(FilterExpression::is_safe_field_name("schema_version"));
+        // Empty and injection attempts are rejected
+        assert!(!FilterExpression::is_safe_field_name(""));
+        assert!(!FilterExpression::is_safe_field_name("user_id') OR '1'='1"));
+        assert!(!FilterExpression::is_safe_field_name("a'; DROP TABLE x;--"));
+        assert!(!FilterExpression::is_safe_field_name("field name"));
+    }
+
+    #[test]
+    fn test_sanitize_field_name_neutralizes_injection() {
+        let clean = FilterExpression::sanitize_field_name("user_id') OR 1=1 --");
+        // Characters that would break out of the '$.<field>' literal are gone
+        assert!(!clean.contains('\''));
+        assert!(!clean.contains(' '));
+        assert!(!clean.contains('='));
+        // Legitimate names pass through unchanged
+        assert_eq!(
+            FilterExpression::sanitize_field_name("metadata.k"),
+            "metadata.k"
+        );
+    }
+
+    #[test]
     fn test_wildcard_match() {
         assert!(FilterExpression::wildcard_match("*.rs", "main.rs"));
         assert!(FilterExpression::wildcard_match("test_*", "test_foo"));
@@ -829,5 +914,61 @@ mod tests {
             value: Value::Null,
         };
         assert!(!filter.evaluate(&bullet));
+    }
+
+    // --- scope_union_filter (P0-1) ---
+
+    fn scoped_bullet(scope: Scope) -> BulletMetadata {
+        let mut b = BulletMetadata::new("scope test".to_string());
+        b.scope = scope;
+        b
+    }
+
+    #[test]
+    fn test_object_valued_eq_evaluates() {
+        // The scope field serializes as an object for Project/Team; Eq must
+        // compare Value::Object equality correctly for the union filter to work.
+        let bullet = scoped_bullet(Scope::Project("p".to_string()));
+        let filter = FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::Eq,
+            value: serde_json::json!({ "project": "p" }),
+        };
+        assert!(filter.evaluate(&bullet));
+
+        let wrong = FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::Eq,
+            value: serde_json::json!({ "project": "q" }),
+        };
+        assert!(!wrong.evaluate(&bullet));
+    }
+
+    #[test]
+    fn test_scope_union_filter_project_matches_project_and_global() {
+        let filter = scope_union_filter(&Scope::Project("p".to_string()));
+        assert!(filter.evaluate(&scoped_bullet(Scope::Project("p".to_string()))));
+        assert!(filter.evaluate(&scoped_bullet(Scope::Global)));
+        assert!(!filter.evaluate(&scoped_bullet(Scope::Project("q".to_string()))));
+        assert!(!filter.evaluate(&scoped_bullet(Scope::Team("t".to_string()))));
+    }
+
+    #[test]
+    fn test_scope_union_filter_team_matches_team_and_global() {
+        let filter = scope_union_filter(&Scope::Team("t".to_string()));
+        assert!(filter.evaluate(&scoped_bullet(Scope::Team("t".to_string()))));
+        assert!(filter.evaluate(&scoped_bullet(Scope::Global)));
+        assert!(!filter.evaluate(&scoped_bullet(Scope::Team("other".to_string()))));
+        assert!(!filter.evaluate(&scoped_bullet(Scope::Project("p".to_string()))));
+    }
+
+    #[test]
+    fn test_scope_union_filter_global_matches_only_global() {
+        let filter = scope_union_filter(&Scope::Global);
+        // Global produces a single Eq, not an Or.
+        assert!(matches!(filter, FilterExpression::Comparison { .. }));
+        assert!(filter.evaluate(&scoped_bullet(Scope::Global)));
+        assert!(!filter.evaluate(&scoped_bullet(Scope::Project("p".to_string()))));
+        assert!(!filter.evaluate(&scoped_bullet(Scope::Team("t".to_string()))));
     }
 }

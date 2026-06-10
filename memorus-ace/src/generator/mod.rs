@@ -87,6 +87,10 @@ pub struct SearchConfig {
     pub token_budget: Option<budget::TokenBudget>,
     /// Optional scope filter: only include bullets matching this scope (Global always included)
     pub scope: Option<Scope>,
+    /// Pre-computed semantic similarity per bullet UUID string. When present
+    /// for a bullet, used as the L4 score instead of embedding cosine
+    /// (payload-hydrated bullets carry no embedding to recompute from).
+    pub semantic_overrides: Option<HashMap<String, f64>>,
 }
 
 impl Default for SearchConfig {
@@ -96,6 +100,7 @@ impl Default for SearchConfig {
             min_score: 0.0,
             token_budget: None,
             scope: None,
+            semantic_overrides: None,
         }
     }
 }
@@ -131,6 +136,11 @@ impl Generator {
     /// Create a new Generator with the given configuration.
     pub fn new(config: GeneratorConfig) -> Self {
         Self { config }
+    }
+
+    /// Read-only access to the resolved generator configuration.
+    pub fn config(&self) -> &GeneratorConfig {
+        &self.config
     }
 
     /// Main search method: score bullets against a query.
@@ -170,6 +180,7 @@ impl Generator {
                     bullet,
                     &mode,
                     &search_config.scope,
+                    search_config.semantic_overrides.as_ref(),
                 );
                 // Apply derivability penalty
                 let deriv = derivability::compute_derivability(&bullet.content);
@@ -304,6 +315,7 @@ impl Generator {
     }
 
     /// Score a single bullet against the query across all four layers.
+    #[allow(clippy::too_many_arguments)]
     fn score_bullet(
         &self,
         query: &str,
@@ -312,6 +324,7 @@ impl Generator {
         bullet: &BulletMetadata,
         mode: &SearchMode,
         search_scope: &Option<Scope>,
+        semantic_overrides: Option<&HashMap<String, f64>>,
     ) -> (ScoreBreakdown, f64) {
         // L1: exact keyword match
         let keyword_score =
@@ -329,11 +342,15 @@ impl Generator {
             self.config.l3_bonus,
         );
 
-        // L4: semantic cosine similarity
-        let semantic_score = match (query_embedding, bullet.embedding.as_deref()) {
-            (Some(qe), Some(be)) => semantic::cosine_similarity(qe, be),
-            _ => 0.0,
-        };
+        // L4: semantic similarity. Prefer a pre-computed override (payload-
+        // hydrated bullets carry no embedding to recompute cosine from);
+        // otherwise fall back to direct cosine when both embeddings exist.
+        let semantic_score = semantic_overrides
+            .and_then(|m| m.get(&bullet.id.to_string()).copied())
+            .unwrap_or_else(|| match (query_embedding, bullet.embedding.as_deref()) {
+                (Some(qe), Some(be)) => semantic::cosine_similarity(qe, be),
+                _ => 0.0,
+            });
 
         // Decay weight from bullet
         let decay_weight = bullet.decay_weight;
@@ -1010,6 +1027,35 @@ mod tests {
             (results[0].final_score - expected).abs() < 1e-6,
             "degraded mode should use keyword_weight=1.0, expected {expected}, got {}",
             results[0].final_score
+        );
+    }
+
+    #[test]
+    fn test_semantic_overrides_used_when_no_embedding() {
+        // Bullets carry no embedding; the override map supplies L4 directly.
+        // In Full mode (query_embedding present) the higher override must win.
+        let generator = Generator::new(GeneratorConfig::default());
+        let high = make_bullet("alpha");
+        let low = make_bullet("beta");
+        let mut overrides = HashMap::new();
+        overrides.insert(high.id.to_string(), 0.9);
+        overrides.insert(low.id.to_string(), 0.1);
+        let bullets = vec![low.clone(), high.clone()];
+
+        let query_emb = vec![1.0f32, 0.0, 0.0];
+        let config = SearchConfig {
+            semantic_overrides: Some(overrides),
+            ..SearchConfig::default()
+        };
+        let results = generator.search("zzz", Some(&query_emb), &bullets, &config);
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            results[0].bullet.id, high.id,
+            "bullet with override 0.9 should outrank override 0.1"
+        );
+        assert!(
+            (results[0].scores.semantic_score - 0.9).abs() < f64::EPSILON,
+            "override value should be used as the semantic score"
         );
     }
 

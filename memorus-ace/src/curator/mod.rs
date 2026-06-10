@@ -28,7 +28,8 @@ use self::dedup::{cosine_similarity, token_overlap};
 #[derive(Debug, Clone)]
 pub struct CuratorConfig {
     /// Similarity at or above which two bullets are considered duplicates
-    /// and the candidate is merged into the existing one (default: 0.8).
+    /// and the candidate is merged into the existing one (default: 0.9 — the
+    /// converged source-of-truth value bridged from the core config).
     pub dedup_threshold: f64,
     /// Similarity at or above which the candidate is skipped entirely because
     /// it adds no new information (default: 0.95).
@@ -45,15 +46,11 @@ pub struct CuratorConfig {
 }
 
 impl Default for CuratorConfig {
+    /// Delegates to the core config default via the bridge so the ace and core
+    /// constants cannot drift. `dedup_threshold` is therefore 0.9 (the
+    /// converged source-of-truth value), not the old ace literal 0.8.
     fn default() -> Self {
-        Self {
-            dedup_threshold: 0.8,
-            skip_threshold: 0.95,
-            token_overlap_fallback: true,
-            conflict_detection: true,
-            conflict_similarity_min: 0.5,
-            conflict_similarity_max: 0.8,
-        }
+        Self::from(&memorus_core::config::CuratorConfig::default())
     }
 }
 
@@ -575,7 +572,7 @@ mod tests {
     #[test]
     fn test_medium_similarity_merged() {
         let a = vec![1.0, 0.0, 0.0];
-        let b = vec![0.9, 0.4359, 0.0];
+        let b = vec![0.92, 0.3919, 0.0];
 
         let sim = dedup::cosine_similarity(&a, &b);
         assert!(
@@ -640,7 +637,7 @@ mod tests {
 
         let c1 = make_candidate_with_embedding("skip me", vec![1.0, 0.0, 0.0]);
         let c2 = make_candidate_with_embedding("add me", vec![0.0, 1.0, 0.0]);
-        let c3 = make_candidate_with_embedding("merge me", vec![0.9, 0.4359, 0.0]);
+        let c3 = make_candidate_with_embedding("merge me", vec![0.92, 0.3919, 0.0]);
 
         let existing = vec![make_existing_with_embedding("existing", vec![1.0, 0.0, 0.0])];
 
@@ -694,7 +691,7 @@ mod tests {
     fn test_merge_keeps_longer_content() {
         let curator = Curator::default();
         let mut candidate = make_candidate("short");
-        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+        candidate.embedding = Some(vec![0.92, 0.3919, 0.0]);
 
         let mut existing = make_existing("this is a much longer content string");
         existing.embedding = Some(vec![1.0, 0.0, 0.0]);
@@ -709,7 +706,7 @@ mod tests {
         let curator = Curator::default();
         let mut candidate = make_candidate("content");
         candidate.instructivity_score = 90;
-        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+        candidate.embedding = Some(vec![0.92, 0.3919, 0.0]);
 
         let mut existing = make_existing("content");
         existing.instructivity_score = 60;
@@ -725,7 +722,7 @@ mod tests {
         let curator = Curator::default();
         let mut candidate = make_candidate("content");
         candidate.instructivity_score = 50;
-        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+        candidate.embedding = Some(vec![0.92, 0.3919, 0.0]);
 
         let mut existing = make_existing("content");
         existing.instructivity_score = 85;
@@ -741,7 +738,7 @@ mod tests {
         let curator = Curator::default();
         let mut candidate = make_candidate("content");
         candidate.tags = vec!["a".to_string(), "b".to_string()];
-        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+        candidate.embedding = Some(vec![0.92, 0.3919, 0.0]);
 
         let mut existing = make_existing("content");
         existing.tags = vec!["b".to_string(), "c".to_string()];
@@ -761,7 +758,7 @@ mod tests {
         let curator = Curator::default();
         let mut candidate = make_candidate("content");
         candidate.related_tools = vec!["cargo".to_string(), "rustc".to_string()];
-        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+        candidate.embedding = Some(vec![0.92, 0.3919, 0.0]);
 
         let mut existing = make_existing("content");
         existing.related_tools = vec!["rustc".to_string(), "clippy".to_string()];
@@ -781,7 +778,7 @@ mod tests {
         let curator = Curator::default();
         let mut candidate = make_candidate("content");
         candidate.key_entities = vec!["rust".to_string(), "wasm".to_string()];
-        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+        candidate.embedding = Some(vec![0.92, 0.3919, 0.0]);
 
         let mut existing = make_existing("content");
         existing.key_entities = vec!["wasm".to_string(), "tokio".to_string()];
@@ -822,7 +819,7 @@ mod tests {
             test_src("c1", 0, 10),
             test_src("c1", 1, 20),
         ];
-        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+        candidate.embedding = Some(vec![0.92, 0.3919, 0.0]);
 
         let mut existing = make_existing("content");
         existing.sources = vec![
@@ -847,7 +844,7 @@ mod tests {
     fn test_merge_preserves_existing_sources_when_candidate_empty() {
         let curator = Curator::default();
         let mut candidate = make_candidate("content");
-        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+        candidate.embedding = Some(vec![0.92, 0.3919, 0.0]);
 
         let mut existing = make_existing("content");
         existing.sources = vec![test_src("c1", 0, 10)];
@@ -865,7 +862,7 @@ mod tests {
         candidate.sources = (0..30)
             .map(|i| test_src(&format!("c-{i:03}"), 0, i as i64))
             .collect();
-        candidate.embedding = Some(vec![0.9, 0.4359, 0.0]);
+        candidate.embedding = Some(vec![0.92, 0.3919, 0.0]);
 
         let mut existing = make_existing("content");
         existing.sources = (0..40)
@@ -936,7 +933,9 @@ mod tests {
     #[test]
     fn test_config_defaults() {
         let config = CuratorConfig::default();
-        assert!((config.dedup_threshold - 0.8).abs() < 1e-6);
+        // dedup_threshold is bridged from the core config SoT (0.9), not the
+        // old ace literal 0.8.
+        assert!((config.dedup_threshold - 0.9).abs() < 1e-6);
         assert!((config.skip_threshold - 0.95).abs() < 1e-6);
         assert!(config.token_overlap_fallback);
         assert!(config.conflict_detection);
@@ -949,7 +948,8 @@ mod tests {
     #[test]
     fn test_curator_default() {
         let curator = Curator::default();
-        assert!((curator.config.dedup_threshold - 0.8).abs() < 1e-6);
+        // Converged source-of-truth dedup threshold.
+        assert!((curator.config.dedup_threshold - 0.9).abs() < 1e-6);
     }
 
     // -- merge_string_vecs helper --------------------------------------------

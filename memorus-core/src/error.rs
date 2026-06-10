@@ -30,6 +30,9 @@ pub enum MemoryError {
     #[error("Filter error: {message}")]
     FilterError { message: String },
 
+    #[error("Pipeline error: {message}")]
+    PipelineError { message: String },
+
     #[error("Serialization error: {message}")]
     SerializationError {
         #[source]

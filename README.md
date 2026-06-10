@@ -24,12 +24,12 @@ It lets you add, retrieve, and manage long-term knowledge across conversations �
 Feed raw conversation messages; memorus-r automatically extracts the meaningful facts, preferences, and patterns. No manual parsing.
 
 ```rust
-let messages = vec![
-    Message::user("I always use dark mode and prefer Rust over Python"),
-];
-memory.add(&messages, "user-1", None, None)?;
+memory.add(
+    "I always use dark mode and prefer Rust over Python",
+    Some("user-1"), None, None, None, true,
+)?;
 
-let results = memory.search("coding preferences", "user-1", None)?;
+let results = memory.search("coding preferences", Some(10), None, None, None)?;
 // → ["prefers dark mode", "prefers Rust over Python"]
 ```
 
@@ -77,7 +77,7 @@ The Reflector is configurable at every stage: score thresholds, max bullet lengt
 **How it works:**
 - Cosine similarity on embeddings (primary)
 - Jaccard token overlap (fallback when embeddings are unavailable)
-- Configurable `dedup_threshold` (default 0.80) and `skip_threshold` (default 0.95)
+- Configurable `dedup_threshold` (default 0.90) and `skip_threshold` (default 0.95)
 - Conflict detection for semantically related but contradictory bullets (e.g., "prefers Python" vs. "prefers Rust")
 
 **Why it matters:** Without a Curator, long-running agents accumulate thousands of near-duplicate memories. The Curator keeps the knowledge base lean and consistent.
@@ -178,10 +178,10 @@ Response to user
 
 ### Option 1: MCP Server — plug into Claude (zero code changes)
 
-Build and start the MCP server:
+Build and start the MCP server (stdio transport):
 ```bash
 cargo build --release -p memorus-server
-./target/release/memorus-r server --mcp
+./target/release/memorus-server mcp
 ```
 
 Add to your Claude Desktop or Claude Code MCP config:
@@ -189,14 +189,14 @@ Add to your Claude Desktop or Claude Code MCP config:
 {
   "mcpServers": {
     "memorus": {
-      "command": "/path/to/memorus-r",
-      "args": ["server", "--mcp"]
+      "command": "/path/to/memorus-server",
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-Claude will automatically call `search_memory`, `add_memory`, `list_memories`, and `forget_memory` as tools — no agent code changes required.
+Claude can then call the memory tools as needed — no agent code changes required.
 
 ---
 
@@ -204,7 +204,7 @@ Claude will automatically call `search_memory`, `add_memory`, `list_memories`, a
 
 Start the REST server:
 ```bash
-./target/release/memorus-r server --rest --port 8080
+./target/release/memorus-server serve --port 8080
 ```
 
 Wrap it as a tool function in your agent:
@@ -258,19 +258,34 @@ def save_conversation(messages: list, user_id: str):
 
 ### Rust
 ```rust
-use memorus_core::prelude::*;
+use memorus_core::config::MemorusConfig;
+use memorus_core::memory::Memory;
 
-let memory = Memory::new(Default::default())?;
+let memory = Memory::new(MemorusConfig::default())?;
 
-// Add — Reflector automatically extracts knowledge from messages
-let messages = vec![
-    Message::user("I prefer dark mode in all my editors"),
-    Message::user("My team uses Rust for all systems code"),
-];
-memory.add(&messages, "user-1", None, None)?;
+// Add — Reflector automatically extracts knowledge from the content.
+// Signature: add(content, user_id, agent_id, run_id, metadata, infer)
+let added = memory.add(
+    "I prefer dark mode in all my editors. My team uses Rust for all systems code.",
+    Some("user-1"), // user_id
+    None,           // agent_id
+    None,           // run_id
+    None,           // metadata
+    true,           // infer — run the ACE pipeline
+)?;
+for item in &added.results {
+    println!("{:?}  {}", item.event, item.memory);
+}
 
-// Search — Generator runs 4-layer hybrid retrieval
-let results = memory.search("editor preferences", "user-1", None)?;
+// Search — Generator runs 4-layer hybrid retrieval.
+// Signature: search(query, limit, filters, threshold, rerank)
+let results = memory.search(
+    "editor preferences",
+    Some(10),  // limit
+    None,      // filters (FilterExpression)
+    Some(0.3), // threshold
+    None,      // rerank
+)?;
 for r in &results {
     println!("{:.2}  {}", r.score, r.memory);
 }
@@ -304,18 +319,28 @@ const results = await memory.search('editor preferences', 'user-1');
 ```
 
 ### CLI
+
+The `memorus-r` binary is the local management CLI. (REST and MCP servers
+live in the separate `memorus-server` binary — see below.)
+
 ```bash
-# Add a memory
-memorus-r add "I prefer dark mode in all editors" --user user-1
+# Learn (add) a memory
+memorus-r learn "I prefer dark mode in all editors" --user-id user-1
 
 # Search
-memorus-r search "editor preferences" --user user-1
+memorus-r search "editor preferences" --limit 10 --threshold 0.3
 
-# List all memories for a user
-memorus-r list --user user-1
+# List stored memories
+memorus-r list --limit 20 --sort created
 
-# Export
-memorus-r export --format json > backup.json
+# Forget a memory by ID
+memorus-r forget <memory-uuid>
+
+# Run a decay sweep over all memories
+memorus-r sweep
+
+# Export the knowledge base
+memorus-r export --format json --output backup.json
 
 # Memory Trust (STORY-R105):
 memorus-r verify --rehydrate-anchors --dry-run --json
@@ -343,9 +368,14 @@ the JSON report shape and on-disk encoding are byte-identical so the same
 store round-trips across languages.
 
 ### MCP Server (for Claude and other LLM toolchains)
+
+The MCP and REST servers ship in the separate `memorus-server` binary:
 ```bash
-memorus-r server --mcp
-# Exposes: memory_add, memory_search, memory_list, memory_delete tools
+# MCP Server (stdio transport — for Claude Desktop / Claude Code)
+memorus-server mcp
+
+# REST API server
+memorus-server serve --port 8080
 ```
 
 ---
@@ -426,7 +456,7 @@ half_life = 30.0
 permanent_threshold = 15
 
 [ace.curator]
-dedup_threshold = 0.80
+dedup_threshold = 0.90
 skip_threshold = 0.95
 ```
 

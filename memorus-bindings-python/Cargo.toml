@@ -12,6 +12,20 @@ crate-type = ["cdylib"]
 [dependencies]
 pyo3 = { version = "0.25", features = ["extension-module"] }
 memorus-core = { path = "../memorus-core" }
+# High-level methods (decay sweep / conflicts / consolidate) drive the ACE
+# engines, which live in this crate. The CLI references it the same way.
+memorus-ace = { path = "../memorus-ace", default-features = false }
+# STORY-R102/R103 — the production FileSystemVerifier lives here. Wired by the
+# constructors when `config.ace.verification.enabled` so search() surfaces
+# verified_status / trust_score. Mirrors the CLI's dependency line.
+memorus-providers = { path = "../memorus-providers" }
+# Team shadow-merge READ-path: reuse the exact MultiPoolRetriever +
+# GitFallbackStorage + shadow_merge orchestration from this crate so a
+# scope="team:NAME" search merges team-pool knowledge read-only into results.
+memorus-team = { path = "../memorus-team" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 serde_json = "1"
 chrono.workspace = true
+uuid.workspace = true
+# Used for non-fatal verify write-back warnings on the async path.
+tracing.workspace = true

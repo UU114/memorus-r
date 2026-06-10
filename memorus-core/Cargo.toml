@@ -32,3 +32,8 @@ tokio = { version = "1", features = ["full", "test-util"] }
 [features]
 default = ["history-sqlite"]
 history-sqlite = ["rusqlite", "r2d2", "r2d2_sqlite"]
+
+# Compile-checked quickstart mirroring the README; built in CI via
+# `cargo build --examples` so the documented API surface cannot drift.
+[[example]]
+name = "quickstart"

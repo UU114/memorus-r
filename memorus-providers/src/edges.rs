@@ -54,7 +54,7 @@ impl EdgeType {
     }
 
     /// Parse a string back into an `EdgeType`.
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse_str(s: &str) -> Option<Self> {
         match s {
             "supersedes" => Some(Self::Supersedes),
             "co_recalled_with" => Some(Self::CoRecalledWith),
@@ -381,7 +381,7 @@ fn row_to_edge(row: &rusqlite::Row<'_>) -> rusqlite::Result<BulletEdge> {
     let updated_at = DateTime::parse_from_rfc3339(&updated_str)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now());
-    let edge_type = EdgeType::from_str(&type_str).unwrap_or(EdgeType::Supersedes);
+    let edge_type = EdgeType::parse_str(&type_str).unwrap_or(EdgeType::Supersedes);
     Ok(BulletEdge {
         from_id,
         to_id,

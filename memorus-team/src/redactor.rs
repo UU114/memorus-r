@@ -396,11 +396,19 @@ mod tests {
     async fn l1_redacts_private_key() {
         let redactor = Redactor::new(RedactorConfig::default());
         let result = redactor
-            .redact("-----BEGIN RSA PRIVATE KEY-----\nMIIEow...", &AlwaysApprove, None)
+            .redact(
+                "-----BEGIN RSA PRIVATE KEY-----\n\
+                 MIIEowIBAAKCAQEAsecretkeybodyMIIEow\n\
+                 -----END RSA PRIVATE KEY-----",
+                &AlwaysApprove,
+                None,
+            )
             .await
             .unwrap()
             .unwrap();
         assert!(result.contains("[REDACTED:PRIVATE_KEY]"));
+        // Ensure the base64 key body is redacted, not just the header.
+        assert!(!result.contains("secretkeybody"), "key body leaked: {}", result);
     }
 
     #[tokio::test]

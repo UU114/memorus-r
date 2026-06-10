@@ -24,12 +24,12 @@ memorus-r 是一个生产级 **AI Agent 持久化记忆层**，围绕两个核�
 直接输入原始对话消息，memorus-r 自动提取有价值的事实、偏好和规律，无需手动解析。
 
 ```rust
-let messages = vec![
-    Message::user("I always use dark mode and prefer Rust over Python"),
-];
-memory.add(&messages, "user-1", None, None)?;
+memory.add(
+    "I always use dark mode and prefer Rust over Python",
+    Some("user-1"), None, None, None, true,
+)?;
 
-let results = memory.search("coding preferences", "user-1", None)?;
+let results = memory.search("coding preferences", Some(10), None, None, None)?;
 // → ["prefers dark mode", "prefers Rust over Python"]
 ```
 
@@ -178,10 +178,10 @@ add_memory(conversation) ──► ACE Reflector 提炼新知识并存储
 
 ### 方式一：MCP Server — 直接接入 Claude（无需改代码）
 
-编译并启动 MCP Server：
+编译并启动 MCP Server（stdio 传输）：
 ```bash
 cargo build --release -p memorus-server
-./target/release/memorus-r server --mcp
+./target/release/memorus-server mcp
 ```
 
 在 Claude Desktop 或 Claude Code 的 MCP 配置中添加：
@@ -189,14 +189,14 @@ cargo build --release -p memorus-server
 {
   "mcpServers": {
     "memorus": {
-      "command": "/path/to/memorus-r",
-      "args": ["server", "--mcp"]
+      "command": "/path/to/memorus-server",
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-Claude 会自动将 `search_memory`、`add_memory`、`list_memories`、`forget_memory` 作为工具调用，**无需修改任何 agent 代码**。
+Claude 会按需调用记忆相关工具，**无需修改任何 agent 代码**。
 
 ---
 
@@ -204,7 +204,7 @@ Claude 会自动将 `search_memory`、`add_memory`、`list_memories`、`forget_m
 
 启动 REST Server：
 ```bash
-./target/release/memorus-r server --rest --port 8080
+./target/release/memorus-server serve --port 8080
 ```
 
 在 agent 中封装为工具函数：
@@ -258,19 +258,34 @@ def save_conversation(messages: list, user_id: str):
 
 ### Rust
 ```rust
-use memorus_core::prelude::*;
+use memorus_core::config::MemorusConfig;
+use memorus_core::memory::Memory;
 
-let memory = Memory::new(Default::default())?;
+let memory = Memory::new(MemorusConfig::default())?;
 
-// 添加 — Reflector 自动从消息中提取知识
-let messages = vec![
-    Message::user("I prefer dark mode in all my editors"),
-    Message::user("My team uses Rust for all systems code"),
-];
-memory.add(&messages, "user-1", None, None)?;
+// 添加 — Reflector 自动从内容中提取知识。
+// 签名：add(content, user_id, agent_id, run_id, metadata, infer)
+let added = memory.add(
+    "I prefer dark mode in all my editors. My team uses Rust for all systems code.",
+    Some("user-1"), // user_id
+    None,           // agent_id
+    None,           // run_id
+    None,           // metadata
+    true,           // infer — 运行 ACE 流水线
+)?;
+for item in &added.results {
+    println!("{:?}  {}", item.event, item.memory);
+}
 
-// 搜索 — Generator 执行 4 层混合检索
-let results = memory.search("editor preferences", "user-1", None)?;
+// 搜索 — Generator 执行 4 层混合检索。
+// 签名：search(query, limit, filters, threshold, rerank)
+let results = memory.search(
+    "editor preferences",
+    Some(10),  // limit
+    None,      // filters (FilterExpression)
+    Some(0.3), // threshold
+    None,      // rerank
+)?;
 for r in &results {
     println!("{:.2}  {}", r.score, r.memory);
 }
@@ -304,24 +319,39 @@ const results = await memory.search('editor preferences', 'user-1');
 ```
 
 ### CLI
+
+`memorus-r` 二进制是本地管理 CLI。（REST 与 MCP Server 位于独立的
+`memorus-server` 二进制 — 见下文。）
+
 ```bash
-# 添加记忆
-memorus-r add "I prefer dark mode in all editors" --user user-1
+# 学习（添加）记忆
+memorus-r learn "I prefer dark mode in all editors" --user-id user-1
 
 # 搜索
-memorus-r search "editor preferences" --user user-1
+memorus-r search "editor preferences" --limit 10 --threshold 0.3
 
-# 列出用户全部记忆
-memorus-r list --user user-1
+# 列出已存储的记忆
+memorus-r list --limit 20 --sort created
 
-# 导出
-memorus-r export --format json > backup.json
+# 按 ID 遗忘（删除）一条记忆
+memorus-r forget <memory-uuid>
+
+# 对所有记忆执行一次衰减扫描
+memorus-r sweep
+
+# 导出知识库
+memorus-r export --format json --output backup.json
 ```
 
 ### MCP Server（供 Claude 等 LLM 工具链使用）
+
+MCP 与 REST Server 位于独立的 `memorus-server` 二进制：
 ```bash
-memorus-r server --mcp
-# 暴露工具：memory_add、memory_search、memory_list、memory_delete
+# MCP Server（stdio 传输 — 供 Claude Desktop / Claude Code）
+memorus-server mcp
+
+# REST API Server
+memorus-server serve --port 8080
 ```
 
 ---

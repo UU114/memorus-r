@@ -58,26 +58,12 @@ pub trait EdgeAdjacency {
 // ---------------------------------------------------------------------------
 
 /// Cosine similarity clamped to `[0, 1]` — negatives pulled to zero.
+///
+/// Delegates to the canonical [`crate::curator::dedup::cosine_similarity`]
+/// (single source of truth) and clamps the result; negative cosine values
+/// between embedding pairs are meaningless for clustering.
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let n = a.len().min(b.len());
-    let mut dot = 0.0f64;
-    let mut na = 0.0f64;
-    let mut nb = 0.0f64;
-    for i in 0..n {
-        let x = a[i] as f64;
-        let y = b[i] as f64;
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    if na <= 0.0 || nb <= 0.0 {
-        return 0.0;
-    }
-    let sim = dot / (na.sqrt() * nb.sqrt());
-    sim.clamp(0.0, 1.0)
+    crate::curator::dedup::cosine_similarity(a, b).clamp(0.0, 1.0)
 }
 
 /// Build undirected adjacency from any `EdgeAdjacency` source.

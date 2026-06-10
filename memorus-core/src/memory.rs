@@ -8,13 +8,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+use std::sync::Arc;
+
 use crate::config::MemorusConfig;
-use crate::engine::MemoryCrudEngine;
+use crate::engine::{AddOptions, MemoryCrudEngine};
 use crate::error::{MemoryError, Result};
 use crate::filter::FilterExpression;
 use crate::models::bullet::VerifiedStatus;
 use crate::traits::embedder::{Embedder, MockEmbedder};
 use crate::traits::llm_provider::LlmProvider;
+use crate::traits::pipeline::{IngestPipeline, SearchPipeline};
 use crate::traits::reranker::Reranker;
 use crate::traits::vector_store::mock::MockVectorStore;
 use crate::traits::vector_store::VectorStore;
@@ -133,6 +136,27 @@ impl AsyncMemory {
     /// when no external providers are configured. For production use with
     /// external backends, prefer [`AsyncMemory::with_components`].
     pub async fn new(config: MemorusConfig) -> Result<Self> {
+        // No verifier by default — STORY-R102: callers opt in via
+        // `with_components`, the builder, or `new_with_verifier`. When absent,
+        // the search path stays byte-identical to the pre-R102 flow.
+        Self::new_with_verifier(config, None).await
+    }
+
+    /// Create a new `AsyncMemory` with an optional trust-layer verifier,
+    /// reusing the same default vector store / embedder / history wiring as
+    /// [`AsyncMemory::new`].
+    ///
+    /// STORY-R102/R103 — `memorus-core` cannot depend on the crate that owns
+    /// the production `FileSystemVerifier` (that lives in `memorus-providers`,
+    /// which depends on this crate). Bindings therefore construct the verifier
+    /// themselves and hand it in here so `search()` emits `verified_status` /
+    /// `trust_score` while the rest of the default construction (history from
+    /// `config.memory.history`, MockVectorStore/MockEmbedder fallbacks) stays
+    /// identical to `new()`. Passing `None` is equivalent to `new()`.
+    pub async fn new_with_verifier(
+        config: MemorusConfig,
+        verifier: Option<std::sync::Arc<dyn Verifier>>,
+    ) -> Result<Self> {
         // Build vector store: default to in-memory MockVectorStore
         let vector_store: Box<dyn VectorStore> = Box::new(MockVectorStore::new());
 
@@ -145,18 +169,11 @@ impl AsyncMemory {
                 .unwrap_or(DEFAULT_MOCK_DIMENSION),
         )));
 
-        // No LLM provider by default
+        // No LLM provider / reranker by default — mirrors `new()`.
         let llm: Option<Box<dyn LlmProvider>> = None;
-
-        // No reranker by default — callers opt in via `with_components` or builder.
         let reranker: Option<Box<dyn Reranker>> = None;
 
-        // No verifier by default — STORY-R102: callers opt in via `with_components`
-        // or the builder. When absent, the search path stays byte-identical to
-        // the pre-R102 flow.
-        let verifier: Option<std::sync::Arc<dyn Verifier>> = None;
-
-        // Build history manager if enabled
+        // Build history manager if enabled (same as `new()`).
         #[cfg(feature = "history-sqlite")]
         let history = if config.memory.history.enabled {
             Some(crate::history::HistoryManager::new(&config.memory.history)?)
@@ -176,7 +193,6 @@ impl AsyncMemory {
             config.memory.clone(),
         );
 
-        // Ensure default collection exists
         engine.ensure_collection_public().await?;
 
         Ok(Self { config, engine })
@@ -248,6 +264,32 @@ impl AsyncMemory {
         self.engine
             .add(content, user_id, agent_id, run_id, metadata, infer)
             .await
+    }
+
+    /// Ingest content with explicit scope + options (P0-1 / P0-3). When an
+    /// ingest pipeline is attached and no anchors are supplied, the ACE
+    /// Sanitize -> Reflect -> Curate path runs; otherwise the direct path.
+    pub async fn add_with_options(
+        &self,
+        content: &str,
+        opts: AddOptions,
+    ) -> Result<AddResult> {
+        self.engine.add_with_options(content, opts).await
+    }
+
+    /// Attach (or replace) the ACE ingest / search pipelines.
+    pub fn attach_pipelines(
+        &mut self,
+        ingest: Option<Arc<dyn IngestPipeline>>,
+        search: Option<Arc<dyn SearchPipeline>>,
+    ) {
+        self.engine.set_pipelines(ingest, search);
+    }
+
+    /// Drain and await in-flight recall reinforcement write-backs. Determinism
+    /// seam for tests and graceful shutdown.
+    pub async fn flush_recall_writebacks(&self) {
+        self.engine.flush_recall_writebacks().await;
     }
 
     /// Ingest content with caller-provided anchors (STORY-R100). Used by the
@@ -328,6 +370,32 @@ impl AsyncMemory {
             .await
     }
 
+    /// Persist a decay sweep result back to the store: rewrite `decay_weight`
+    /// for the given active bullets and delete the archived bullets. Returns
+    /// `(updated, archived)` counts of rows actually touched. Used by the MCP
+    /// `run_decay_sweep` tool to make the sweep durable on a real backend.
+    pub async fn persist_decay_sweep(
+        &self,
+        weight_updates: &[(uuid::Uuid, f64)],
+        archive_ids: &[uuid::Uuid],
+    ) -> Result<(usize, usize)> {
+        self.engine
+            .persist_decay_sweep(weight_updates, archive_ids)
+            .await
+    }
+
+    /// Durably apply a batch of metadata patches to existing bullets. Each
+    /// entry rewrites only the patched payload keys (sources / supersede /
+    /// conflict markers / updated_at) on the resolved record, preserving all
+    /// other fields. Returns the count of rows actually patched. Used by the
+    /// daemon's consolidate adapter so knowledge-evolution provenance survives.
+    pub async fn persist_metadata_patch(
+        &self,
+        updates: &[(uuid::Uuid, crate::engine::MetadataPatchEntry)],
+    ) -> Result<usize> {
+        self.engine.persist_metadata_patch(updates).await
+    }
+
     /// Delete a single memory by id.
     pub async fn delete(&self, id: &str) -> Result<()> {
         self.engine.delete(id).await
@@ -343,6 +411,13 @@ impl AsyncMemory {
         self.engine.delete_all(user_id, agent_id, run_id).await
     }
 
+    /// Completely erase one user's data (Right-to-Erasure / GDPR Art. 17):
+    /// drops their vector rows and purges their history, leaving only a
+    /// content-free, UUID-only audit trail. Returns the number of memories erased.
+    pub async fn erase_user(&self, user_id: &str) -> Result<usize> {
+        self.engine.erase_user(user_id).await
+    }
+
     /// Return the change history for a memory.
     pub async fn history(&self, id: &str) -> Result<Vec<HistoryEntry>> {
         self.engine.history(id).await
@@ -353,8 +428,10 @@ impl AsyncMemory {
         self.engine.reset().await
     }
 
-    /// Graceful shutdown — currently a no-op; reserved for future flush/close logic.
+    /// Graceful shutdown — flushes in-flight recall reinforcement write-backs
+    /// so boosts issued by recent searches are persisted before exit.
     pub async fn shutdown(&self) -> Result<()> {
+        self.engine.flush_recall_writebacks().await;
         Ok(())
     }
 }
@@ -375,6 +452,8 @@ pub struct AsyncMemoryBuilder {
     // engine may fan out to async tasks; `Box<dyn Verifier>` would not suffice
     // once we wire verifier into background pipelines downstream.
     verifier: Option<std::sync::Arc<dyn Verifier>>,
+    ingest_pipeline: Option<Arc<dyn IngestPipeline>>,
+    search_pipeline: Option<Arc<dyn SearchPipeline>>,
     #[cfg(feature = "history-sqlite")]
     history: Option<crate::history::HistoryManager>,
 }
@@ -418,6 +497,18 @@ impl AsyncMemoryBuilder {
         self
     }
 
+    /// Attach an ACE ingest pipeline (Sanitize -> Reflect -> Curate).
+    pub fn ingest_pipeline(mut self, pipeline: Arc<dyn IngestPipeline>) -> Self {
+        self.ingest_pipeline = Some(pipeline);
+        self
+    }
+
+    /// Attach an ACE search pipeline (hybrid rank + recall reinforcement).
+    pub fn search_pipeline(mut self, pipeline: Arc<dyn SearchPipeline>) -> Self {
+        self.search_pipeline = Some(pipeline);
+        self
+    }
+
     /// Set a custom history manager.
     #[cfg(feature = "history-sqlite")]
     pub fn history(mut self, history: crate::history::HistoryManager) -> Self {
@@ -428,12 +519,16 @@ impl AsyncMemoryBuilder {
     /// Build the [`AsyncMemory`] instance.
     pub async fn build(self) -> Result<AsyncMemory> {
         let config = self.config.unwrap_or_default();
+        let ingest_pipeline = self.ingest_pipeline;
+        let search_pipeline = self.search_pipeline;
 
-        if self.vector_store.is_some()
+        let mut memory = if self.vector_store.is_some()
             || self.embedder.is_some()
             || self.llm.is_some()
             || self.reranker.is_some()
             || self.verifier.is_some()
+            || ingest_pipeline.is_some()
+            || search_pipeline.is_some()
         {
             // Use provided components, falling back to defaults for missing ones
             let vector_store = self
@@ -460,10 +555,15 @@ impl AsyncMemoryBuilder {
                 #[cfg(feature = "history-sqlite")]
                 self.history,
             )
-            .await
+            .await?
         } else {
-            AsyncMemory::new(config).await
+            AsyncMemory::new(config).await?
+        };
+
+        if ingest_pipeline.is_some() || search_pipeline.is_some() {
+            memory.attach_pipelines(ingest_pipeline, search_pipeline);
         }
+        Ok(memory)
     }
 }
 
@@ -482,9 +582,23 @@ pub struct Memory {
 impl Memory {
     /// Create a new synchronous `Memory` with the given configuration.
     pub fn new(config: MemorusConfig) -> Result<Self> {
+        Self::new_with_verifier(config, None)
+    }
+
+    /// Create a synchronous `Memory` with an optional trust-layer verifier.
+    ///
+    /// STORY-R102/R103 — blocking counterpart of
+    /// [`AsyncMemory::new_with_verifier`]; lets bindings inject the production
+    /// `FileSystemVerifier` (built in `memorus-providers`) so `search()`
+    /// surfaces `verified_status` / `trust_score`. Passing `None` is
+    /// equivalent to `new()`.
+    pub fn new_with_verifier(
+        config: MemorusConfig,
+        verifier: Option<std::sync::Arc<dyn Verifier>>,
+    ) -> Result<Self> {
         let runtime =
             tokio::runtime::Runtime::new().map_err(|e| MemoryError::IoError { source: e })?;
-        let inner = runtime.block_on(AsyncMemory::new(config))?;
+        let inner = runtime.block_on(AsyncMemory::new_with_verifier(config, verifier))?;
         Ok(Self { runtime, inner })
     }
 
@@ -505,6 +619,26 @@ impl Memory {
     ) -> Result<AddResult> {
         self.runtime
             .block_on(self.inner.add(content, user_id, agent_id, run_id, metadata, infer))
+    }
+
+    /// Ingest content with explicit scope + options (blocking).
+    pub fn add_with_options(&self, content: &str, opts: AddOptions) -> Result<AddResult> {
+        self.runtime
+            .block_on(self.inner.add_with_options(content, opts))
+    }
+
+    /// Attach (or replace) the ACE ingest / search pipelines (blocking).
+    pub fn attach_pipelines(
+        &mut self,
+        ingest: Option<Arc<dyn IngestPipeline>>,
+        search: Option<Arc<dyn SearchPipeline>>,
+    ) {
+        self.inner.attach_pipelines(ingest, search);
+    }
+
+    /// Drain and await in-flight recall reinforcement write-backs (blocking).
+    pub fn flush_recall_writebacks(&self) {
+        self.runtime.block_on(self.inner.flush_recall_writebacks());
     }
 
     /// Semantic search (blocking). See [`AsyncMemory::search`] for rerank semantics.

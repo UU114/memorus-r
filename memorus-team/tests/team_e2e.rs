@@ -379,14 +379,14 @@ async fn test_multi_pool_with_git_and_cache() {
 async fn test_shadow_merge_multi_source() {
     // Set up local results (simulating local memory pool)
     let local_results = vec![
-        TeamSearchResult {
-            bullet: BulletMetadata::new("local: prefer async rust".to_string()),
-            score: 0.9,
-        },
-        TeamSearchResult {
-            bullet: BulletMetadata::new("local: use tokio runtime".to_string()),
-            score: 0.7,
-        },
+        TeamSearchResult::new(
+            BulletMetadata::new("local: prefer async rust".to_string()),
+            0.9,
+        ),
+        TeamSearchResult::new(
+            BulletMetadata::new("local: use tokio runtime".to_string()),
+            0.7,
+        ),
     ];
 
     // Set up GitFallbackStorage as a team backend
@@ -428,12 +428,12 @@ async fn test_shadow_merge_multi_source() {
 #[tokio::test]
 async fn test_shadow_merge_mandatory_injection() {
     // Local results
-    let local_results = vec![TeamSearchResult {
-        bullet: BulletMetadata::new("local: best practice".to_string()),
-        score: 1.0,
-    }];
+    let local_results = vec![TeamSearchResult::new(
+        BulletMetadata::new("local: best practice".to_string()),
+        1.0,
+    )];
 
-    // Team cache with a mandatory bullet
+    // Team cache with a mandatory bullet, arriving via sync.
     let cache_storage = Arc::new(TeamCacheStorage::new(test_config()));
     let mandatory = make_mandatory_team_bullet("MANDATORY: never store secrets in code");
     cache_storage
@@ -447,12 +447,20 @@ async fn test_shadow_merge_mandatory_injection() {
     let config = ShadowMergeConfig::default();
     let merged = shadow_merge(&local_results, &team_results, &config);
 
-    // Mandatory should be first regardless of score
-    if !merged.is_empty() && merged.iter().any(|r| r.is_mandatory) {
-        let mandatory_idx = merged.iter().position(|r| r.is_mandatory).unwrap();
-        assert_eq!(mandatory_idx, 0, "Mandatory bullet should be at position 0");
-        assert_eq!(merged[0].effective_score, f64::MAX);
-    }
+    // SECURITY (fail-closed): a server-SYNCED mandatory bullet is NOT honored in
+    // no-key mode — `apply_sync` stamps it `Synced`, which the trust gate demotes
+    // to advisory. Mandatory enforcement from a server requires a configured
+    // hmac_key (+ per-bullet signature, transport milestone). So the mandatory
+    // bullet must be present but NOT force-injected at position 0.
+    let injected_mandatory = merged.iter().find(|r| r.is_mandatory);
+    assert!(
+        injected_mandatory.is_none(),
+        "synced mandatory bullet must be demoted in no-key mode, not injected"
+    );
+    let secret_bullet = merged
+        .iter()
+        .find(|r| r.bullet.content.contains("never store secrets"));
+    assert!(secret_bullet.is_some(), "the bullet is retained, just advisory");
 }
 
 #[tokio::test]
@@ -461,26 +469,26 @@ async fn test_shadow_merge_dedup_across_sources() {
     let shared_content = "use cargo test for all modules";
     let shared_hash = BulletMetadata::compute_hash(shared_content);
 
-    let local_results = vec![TeamSearchResult {
-        bullet: {
+    let local_results = vec![TeamSearchResult::new(
+        {
             let mut b = BulletMetadata::new(shared_content.to_string());
             b.hash = shared_hash.clone();
             b
         },
-        score: 0.8,
-    }];
+        0.8,
+    )];
 
     // Team has a bullet with the same hash
     let team_results = vec![memorus_team::multi_pool::BackendResults {
         backend_name: "team-cache".to_string(),
-        results: vec![TeamSearchResult {
-            bullet: {
+        results: vec![TeamSearchResult::new(
+            {
                 let mut b = BulletMetadata::new(shared_content.to_string());
                 b.hash = shared_hash.clone();
                 b
             },
-            score: 0.95,
-        }],
+            0.95,
+        )],
     }];
 
     let config = ShadowMergeConfig::default();
@@ -542,9 +550,11 @@ async fn test_team_cache_retrieval_performance() {
 async fn test_shadow_merge_performance() {
     // Setup local results (50 items)
     let local_results: Vec<TeamSearchResult> = (0..50)
-        .map(|i| TeamSearchResult {
-            bullet: BulletMetadata::new(format!("local item {} about rust programming", i)),
-            score: 0.5 + (i as f64 * 0.01),
+        .map(|i| {
+            TeamSearchResult::new(
+                BulletMetadata::new(format!("local item {} about rust programming", i)),
+                0.5 + (i as f64 * 0.01),
+            )
         })
         .collect();
 
@@ -553,12 +563,14 @@ async fn test_shadow_merge_performance() {
         .map(|backend_idx| memorus_team::multi_pool::BackendResults {
             backend_name: format!("backend-{}", backend_idx),
             results: (0..50)
-                .map(|i| TeamSearchResult {
-                    bullet: BulletMetadata::new(format!(
-                        "team-{} item {} about deployment",
-                        backend_idx, i
-                    )),
-                    score: 0.3 + (i as f64 * 0.01),
+                .map(|i| {
+                    TeamSearchResult::new(
+                        BulletMetadata::new(format!(
+                            "team-{} item {} about deployment",
+                            backend_idx, i
+                        )),
+                        0.3 + (i as f64 * 0.01),
+                    )
                 })
                 .collect(),
         })
@@ -661,10 +673,10 @@ async fn test_full_pipeline_e2e() {
     assert_eq!(team_results.len(), 2); // Two backends
 
     // 5. Simulate local results
-    let local_results = vec![TeamSearchResult {
-        bullet: BulletMetadata::new("local: I prefer rebasing over merging".to_string()),
-        score: 0.85,
-    }];
+    let local_results = vec![TeamSearchResult::new(
+        BulletMetadata::new("local: I prefer rebasing over merging".to_string()),
+        0.85,
+    )];
 
     // 6. Shadow merge
     let config = ShadowMergeConfig::default();

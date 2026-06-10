@@ -14,7 +14,8 @@ use tracing::warn;
 use memorus_core::error::MemoryError;
 use memorus_core::models::bullet::BulletMetadata;
 
-use crate::storage_backend::{StorageBackend, TeamSearchResult};
+use crate::storage_backend::{MandatorySource, StorageBackend, TeamSearchResult};
+use crate::types::Enforcement;
 
 /// JSONL header metadata describing the playbook format and embedding config.
 #[derive(Debug, Serialize, Deserialize)]
@@ -186,10 +187,16 @@ impl GitFallbackStorage {
 
                 let normalized = score / token_count;
                 if normalized > 0.0 {
-                    Some(TeamSearchResult {
-                        bullet: bullet.clone(),
-                        score: normalized,
-                    })
+                    // git-fallback is an attacker-writable file (.ace/playbook.jsonl):
+                    // never read enforcement from its freeform metadata. Tag every
+                    // bullet External (enforcement advisory) so a "Mandatory" line is
+                    // demoted at the merge gate unless later HMAC-verified.
+                    Some(TeamSearchResult::with_provenance(
+                        bullet.clone(),
+                        normalized,
+                        Enforcement::Suggested,
+                        MandatorySource::External,
+                    ))
                 } else {
                     None
                 }

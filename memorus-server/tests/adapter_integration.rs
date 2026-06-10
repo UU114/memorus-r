@@ -37,6 +37,7 @@ impl TestHarness {
             )),
             start_time: std::time::Instant::now(),
             api_key: None,
+            cors_origins: None,
         };
         let rest_app = create_router(state);
 
@@ -62,6 +63,7 @@ impl TestHarness {
             memory: Arc::new(Some(rest_memory)),
             start_time: std::time::Instant::now(),
             api_key: None,
+            cors_origins: None,
         };
         let rest_app = create_router(state);
         let mcp_server = McpServer::from_memory(memory_arc);

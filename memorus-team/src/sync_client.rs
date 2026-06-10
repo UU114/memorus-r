@@ -31,6 +31,13 @@ pub struct SyncResponse {
     /// Server-computed checksum for full sync validation.
     #[serde(default)]
     pub checksum: Option<String>,
+    // TRANSPORT-DEFERRED: server_mac / server_seq / server_id (for
+    // `crypto::verify_server_mac` and the `Synced`→`Verified` upgrade) are added
+    // alongside the real transport in the federation milestone. Until then the
+    // stub never carries them, so `apply_sync` stamps every synced bullet
+    // `Synced` — which the merge gate demotes from Mandatory in no-key mode (the
+    // present-day fail-closed posture). Adding the fields now would only churn
+    // ~25 stub-response literals for a code path that never executes.
 }
 
 /// A single tag entry in the taxonomy response from the server.

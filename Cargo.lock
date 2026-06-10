@@ -2841,10 +2841,15 @@ name = "memorus-bindings-python"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "memorus-ace",
  "memorus-core",
+ "memorus-providers",
+ "memorus-team",
  "pyo3",
  "serde_json",
  "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3002,11 +3007,14 @@ dependencies = [
  "http-body-util",
  "memorus-ace",
  "memorus-core",
+ "memorus-providers",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "toml 0.8.23",
  "tower 0.5.3",
  "tower-http",
  "tracing",
@@ -3022,6 +3030,7 @@ dependencies = [
  "chrono",
  "dirs",
  "futures",
+ "hmac",
  "memorus-ace",
  "memorus-core",
  "serde",

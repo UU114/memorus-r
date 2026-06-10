@@ -85,7 +85,10 @@ pub(crate) fn filter_to_pg_sql(
             (format!("NOT ({clause})"), params)
         }
         FilterExpression::Comparison { field, op, value } => {
-            let json_path = format!("payload->>'{field}'");
+            // Defense-in-depth against SQL injection: the field name is interpolated
+            // into the query string (only op/value are parameterized).
+            let safe_field = FilterExpression::sanitize_field_name(field);
+            let json_path = format!("payload->>'{safe_field}'");
             pg_comparison_to_sql(&json_path, op, value, counter)
         }
     }
@@ -220,7 +223,10 @@ pub(crate) fn filter_to_mysql_sql(filter: &FilterExpression) -> (String, Vec<Val
             (format!("NOT ({clause})"), params)
         }
         FilterExpression::Comparison { field, op, value } => {
-            let json_path = format!("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.{field}'))");
+            // Defense-in-depth against SQL injection: the field name is interpolated
+            // into the query string (only op/value are parameterized).
+            let safe_field = FilterExpression::sanitize_field_name(field);
+            let json_path = format!("JSON_UNQUOTE(JSON_EXTRACT(payload, '$.{safe_field}'))");
             mysql_comparison_to_sql(&json_path, op, value)
         }
     }
@@ -367,6 +373,21 @@ mod tests {
         let (sql, params) = filter_to_pg_sql(&filter, &mut counter);
         assert_eq!(sql, "payload->>'user_id' = $1");
         assert_eq!(params, vec![Value::String("u1".to_string())]);
+    }
+
+    #[cfg(feature = "pgvector")]
+    #[test]
+    fn test_pg_filter_rejects_field_injection() {
+        let mut counter = PgParamCounter::new();
+        let filter = FilterExpression::Comparison {
+            field: "user_id') OR '1'='1".to_string(),
+            op: CompareOp::Eq,
+            value: Value::String("x".to_string()),
+        };
+        let (sql, _) = filter_to_pg_sql(&filter, &mut counter);
+        // The injected quote/paren must not survive into the SQL string.
+        assert!(!sql.contains("OR '1'='1"));
+        assert!(!sql.contains("')"));
     }
 
     #[test]

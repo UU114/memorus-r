@@ -33,15 +33,10 @@ pub struct DecayConfig {
 }
 
 impl Default for DecayConfig {
+    /// Delegates to the core config default via the bridge so the ace and core
+    /// decay constants cannot drift.
     fn default() -> Self {
-        Self {
-            half_life: 30.0,
-            boost_factor: 0.1,
-            protection_days: 7.0,
-            permanent_threshold: 15,
-            archive_threshold: 0.02,
-            recall_boost_enabled: true,
-        }
+        Self::from(&memorus_core::config::DecayConfig::default())
     }
 }
 

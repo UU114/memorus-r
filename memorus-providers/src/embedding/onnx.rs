@@ -468,7 +468,7 @@ fn run_batch_inference(
 
         mean_pool(&output_3d, &mask_2d, expected_dim)
     } else if out_shape.len() == 2 {
-        // [batch, hidden_dim] -> already pooled, just slice.
+        // [batch, hidden_dim] -> already pooled, just slice and L2 normalize.
         let hidden_dim = out_shape[1] as usize;
         let mut results = Vec::with_capacity(batch_size);
         for i in 0..batch_size {
@@ -476,6 +476,7 @@ fn run_batch_inference(
             let end = start + hidden_dim.min(expected_dim);
             let mut vec = flat_data[start..end].to_vec();
             vec.resize(expected_dim, 0.0);
+            l2_normalize(&mut vec);
             results.push(vec);
         }
         results
@@ -508,10 +509,15 @@ fn build_attention_mask_2d(
     mask
 }
 
-/// Mean pooling: weighted average of token embeddings using the attention mask.
+/// Mean pooling followed by L2 normalization, matching the Python reference.
 ///
 /// For each sample in the batch:
-///   embedding = sum(token_embedding * mask) / sum(mask)
+///   pooled    = sum(token_embedding * mask) / sum(mask)
+///   embedding = pooled / max(||pooled||, eps)
+///
+/// L2 normalization is required so vectors produced by the Rust and Python
+/// pipelines share the same magnitude and remain interchangeable for cosine
+/// ranking across languages.
 pub fn mean_pool(
     token_embeddings: &Array3<f32>,
     attention_mask: &Array2<f32>,
@@ -544,14 +550,34 @@ pub fn mean_pool(
             }
         }
 
-        // Truncate or pad to expected_dim.
+        // Truncate or pad to expected_dim before normalizing so the unit-norm
+        // guarantee holds over the final output vector.
         sum.resize(expected_dim, 0.0);
         sum.truncate(expected_dim);
+
+        // L2 normalize each pooled vector independently.
+        l2_normalize(&mut sum);
 
         results.push(sum);
     }
 
     results
+}
+
+/// L2-normalize a vector in place.
+///
+/// Divides each component by the vector's Euclidean norm so the result has
+/// unit length. To avoid dividing by zero, the norm is clamped to a small
+/// epsilon (matching the Python reference, which clips the norm to `1e-9`);
+/// a zero (or near-zero) input therefore stays a zero vector rather than
+/// producing NaN/Inf.
+pub fn l2_normalize(vec: &mut [f32]) {
+    let norm = vec.iter().map(|v| v * v).sum::<f32>().sqrt();
+    // Clamp to epsilon to keep the output finite for zero-norm inputs.
+    let denom = norm.max(1e-9);
+    for v in vec.iter_mut() {
+        *v /= denom;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -624,10 +650,15 @@ mod tests {
         assert_eq!(model_default_dimension("unknown"), 384);
     }
 
+    /// Return the L2 norm of a slice.
+    fn norm_of(v: &[f32]) -> f32 {
+        v.iter().map(|x| x * x).sum::<f32>().sqrt()
+    }
+
     #[test]
     fn test_mean_pool_identity() {
         // Single sample, single token, dimension 3.
-        // With mask = 1, mean pool should return the token itself.
+        // With mask = 1, mean pool yields the token itself, then L2 normalized.
         let embeddings = Array3::from_shape_vec(
             (1, 1, 3),
             vec![1.0, 2.0, 3.0],
@@ -637,14 +668,21 @@ mod tests {
 
         let results = mean_pool(&embeddings, &mask, 3);
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0], vec![1.0, 2.0, 3.0]);
+        // Direction preserved: result == [1,2,3] / ||[1,2,3]||.
+        let n = (1.0f32 + 4.0 + 9.0).sqrt();
+        let expected = [1.0 / n, 2.0 / n, 3.0 / n];
+        for (a, b) in results[0].iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-6, "Expected {b}, got {a}");
+        }
+        // And the output is unit length.
+        assert!((norm_of(&results[0]) - 1.0).abs() < 1e-6);
     }
 
     #[test]
     fn test_mean_pool_averaging() {
         // Single sample, 2 tokens, dimension 2.
         // Tokens: [1.0, 2.0] and [3.0, 4.0], both with mask = 1.
-        // Mean: [(1+3)/2, (2+4)/2] = [2.0, 3.0].
+        // Mean: [(1+3)/2, (2+4)/2] = [2.0, 3.0], then L2 normalized.
         let embeddings = Array3::from_shape_vec(
             (1, 2, 2),
             vec![1.0, 2.0, 3.0, 4.0],
@@ -654,10 +692,12 @@ mod tests {
 
         let results = mean_pool(&embeddings, &mask, 2);
         assert_eq!(results.len(), 1);
-        let expected = vec![2.0, 3.0];
+        let n = (4.0f32 + 9.0).sqrt();
+        let expected = [2.0 / n, 3.0 / n];
         for (a, b) in results[0].iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-6, "Expected {b}, got {a}");
         }
+        assert!((norm_of(&results[0]) - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -665,7 +705,7 @@ mod tests {
         // Single sample, 3 tokens, dimension 2.
         // Tokens: [1.0, 2.0], [3.0, 4.0], [5.0, 6.0]
         // Mask: [1, 1, 0] -> only first two tokens contribute.
-        // Mean: [(1+3)/2, (2+4)/2] = [2.0, 3.0].
+        // Mean: [(1+3)/2, (2+4)/2] = [2.0, 3.0], then L2 normalized.
         let embeddings = Array3::from_shape_vec(
             (1, 3, 2),
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
@@ -675,10 +715,12 @@ mod tests {
 
         let results = mean_pool(&embeddings, &mask, 2);
         assert_eq!(results.len(), 1);
-        let expected = vec![2.0, 3.0];
+        let n = (4.0f32 + 9.0).sqrt();
+        let expected = [2.0 / n, 3.0 / n];
         for (a, b) in results[0].iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-6, "Expected {b}, got {a}");
         }
+        assert!((norm_of(&results[0]) - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -686,6 +728,7 @@ mod tests {
         // 2 samples, 2 tokens each, dimension 2.
         // Sample 0: [1, 2], [3, 4], mask [1, 1] -> mean [2, 3]
         // Sample 1: [10, 20], [30, 40], mask [1, 0] -> mean [10, 20]
+        // Each row is L2 normalized independently.
         let embeddings = Array3::from_shape_vec(
             (2, 2, 2),
             vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0],
@@ -700,18 +743,25 @@ mod tests {
         let results = mean_pool(&embeddings, &mask, 2);
         assert_eq!(results.len(), 2);
 
-        // Sample 0.
-        assert!((results[0][0] - 2.0).abs() < 1e-6);
-        assert!((results[0][1] - 3.0).abs() < 1e-6);
+        // Sample 0: [2, 3] normalized.
+        let n0 = (4.0f32 + 9.0).sqrt();
+        assert!((results[0][0] - 2.0 / n0).abs() < 1e-6);
+        assert!((results[0][1] - 3.0 / n0).abs() < 1e-6);
 
-        // Sample 1 (only first token, mask=0 on second).
-        assert!((results[1][0] - 10.0).abs() < 1e-6);
-        assert!((results[1][1] - 20.0).abs() < 1e-6);
+        // Sample 1: [10, 20] normalized (only first token, mask=0 on second).
+        let n1 = (100.0f32 + 400.0).sqrt();
+        assert!((results[1][0] - 10.0 / n1).abs() < 1e-6);
+        assert!((results[1][1] - 20.0 / n1).abs() < 1e-6);
+
+        // Each row independently has unit norm.
+        assert!((norm_of(&results[0]) - 1.0).abs() < 1e-6);
+        assert!((norm_of(&results[1]) - 1.0).abs() < 1e-6);
     }
 
     #[test]
     fn test_mean_pool_zero_mask() {
-        // All mask values are zero -> should return zeros (no division by zero panic).
+        // All mask values are zero -> should return finite zeros (no NaN/Inf,
+        // no division-by-zero panic), matching the Python clip-to-epsilon path.
         let embeddings = Array3::from_shape_vec(
             (1, 2, 3),
             vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
@@ -722,11 +772,12 @@ mod tests {
         let results = mean_pool(&embeddings, &mask, 3);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0], vec![0.0, 0.0, 0.0]);
+        assert!(results[0].iter().all(|v| v.is_finite()));
     }
 
     #[test]
     fn test_mean_pool_truncate_dimension() {
-        // Hidden dim is 4, but expected dim is 2 -> truncate.
+        // Hidden dim is 4, but expected dim is 2 -> truncate, then normalize.
         let embeddings = Array3::from_shape_vec(
             (1, 1, 4),
             vec![1.0, 2.0, 3.0, 4.0],
@@ -736,12 +787,16 @@ mod tests {
 
         let results = mean_pool(&embeddings, &mask, 2);
         assert_eq!(results[0].len(), 2);
-        assert_eq!(results[0], vec![1.0, 2.0]);
+        // Truncated to [1, 2], then normalized.
+        let n = (1.0f32 + 4.0).sqrt();
+        assert!((results[0][0] - 1.0 / n).abs() < 1e-6);
+        assert!((results[0][1] - 2.0 / n).abs() < 1e-6);
+        assert!((norm_of(&results[0]) - 1.0).abs() < 1e-6);
     }
 
     #[test]
     fn test_mean_pool_pad_dimension() {
-        // Hidden dim is 2, but expected dim is 4 -> pad with zeros.
+        // Hidden dim is 2, but expected dim is 4 -> pad with zeros, then normalize.
         let embeddings = Array3::from_shape_vec(
             (1, 1, 2),
             vec![1.0, 2.0],
@@ -751,7 +806,58 @@ mod tests {
 
         let results = mean_pool(&embeddings, &mask, 4);
         assert_eq!(results[0].len(), 4);
-        assert_eq!(results[0], vec![1.0, 2.0, 0.0, 0.0]);
+        let n = (1.0f32 + 4.0).sqrt();
+        let expected = [1.0 / n, 2.0 / n, 0.0, 0.0];
+        for (a, b) in results[0].iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-6, "Expected {b}, got {a}");
+        }
+        assert!((norm_of(&results[0]) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_mean_pool_output_is_unit_norm() {
+        // Non-degenerate input: pooled vector must have norm ~= 1.0.
+        let embeddings = Array3::from_shape_vec(
+            (1, 2, 4),
+            vec![0.5, -1.2, 3.3, 0.1, 2.0, 0.7, -0.4, 1.1],
+        )
+        .unwrap();
+        let mask = Array2::from_shape_vec((1, 2), vec![1.0, 1.0]).unwrap();
+
+        let results = mean_pool(&embeddings, &mask, 4);
+        assert_eq!(results.len(), 1);
+        assert!(
+            (norm_of(&results[0]) - 1.0).abs() < 1e-6,
+            "Output norm should be ~1.0, got {}",
+            norm_of(&results[0])
+        );
+    }
+
+    #[test]
+    fn test_l2_normalize_unit_norm() {
+        let mut v = vec![3.0f32, 4.0];
+        l2_normalize(&mut v);
+        // 3-4-5 triangle: result is [0.6, 0.8] with unit norm.
+        assert!((v[0] - 0.6).abs() < 1e-6);
+        assert!((v[1] - 0.8).abs() < 1e-6);
+        assert!((norm_of(&v) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_l2_normalize_zero_vector_stays_finite() {
+        // Zero input must not produce NaN/Inf; it stays a zero vector.
+        let mut v = vec![0.0f32, 0.0, 0.0];
+        l2_normalize(&mut v);
+        assert_eq!(v, vec![0.0, 0.0, 0.0]);
+        assert!(v.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn test_l2_normalize_already_unit() {
+        let mut v = vec![1.0f32, 0.0, 0.0];
+        l2_normalize(&mut v);
+        assert!((v[0] - 1.0).abs() < 1e-6);
+        assert!((norm_of(&v) - 1.0).abs() < 1e-6);
     }
 
     #[test]

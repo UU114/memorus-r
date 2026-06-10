@@ -268,6 +268,91 @@ impl HistoryManager {
         })?
     }
 
+    /// Purge every history record attributed to a given actor (user).
+    ///
+    /// This is the per-subject erasure primitive required for Right-to-Erasure
+    /// (GDPR Art. 17): `reset()` only supports a global wipe, which cannot honor
+    /// a single user's deletion request. Returns the number of rows removed.
+    pub async fn delete_for_actor(&self, actor_id: &str) -> Result<usize> {
+        let pool = self.pool.clone();
+        let actor_id = actor_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = pool.get().map_err(|e| MemoryError::StorageError {
+                source: Box::new(e),
+                message: "Failed to get connection from pool".to_string(),
+            })?;
+
+            let removed = conn
+                .execute(
+                    "DELETE FROM memory_history WHERE actor_id = ?1",
+                    rusqlite::params![actor_id],
+                )
+                .map_err(|e| MemoryError::StorageError {
+                    source: Box::new(e),
+                    message: "Failed to delete history for actor".to_string(),
+                })?;
+
+            Ok(removed)
+        })
+        .await
+        .map_err(|e| MemoryError::StorageError {
+            source: Box::new(e),
+            message: "Tokio task join error in delete_for_actor".to_string(),
+        })?
+    }
+
+    /// Purge every history record for the given memory IDs, regardless of actor.
+    ///
+    /// ADD/UPDATE rows may carry the original plaintext content with a NULL
+    /// `actor_id`, so erasing a user requires purging by memory ID as well as by
+    /// actor. Returns the number of rows removed.
+    pub async fn delete_for_memory_ids(&self, memory_ids: &[String]) -> Result<usize> {
+        if memory_ids.is_empty() {
+            return Ok(0);
+        }
+        let pool = self.pool.clone();
+        let memory_ids = memory_ids.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = pool.get().map_err(|e| MemoryError::StorageError {
+                source: Box::new(e),
+                message: "Failed to get connection from pool".to_string(),
+            })?;
+
+            let tx = conn.transaction().map_err(|e| MemoryError::StorageError {
+                source: Box::new(e),
+                message: "Failed to begin transaction".to_string(),
+            })?;
+            let mut removed = 0usize;
+            {
+                let mut stmt = tx
+                    .prepare("DELETE FROM memory_history WHERE memory_id = ?1")
+                    .map_err(|e| MemoryError::StorageError {
+                        source: Box::new(e),
+                        message: "Failed to prepare delete statement".to_string(),
+                    })?;
+                for id in &memory_ids {
+                    removed +=
+                        stmt.execute(rusqlite::params![id])
+                            .map_err(|e| MemoryError::StorageError {
+                                source: Box::new(e),
+                                message: "Failed to delete history for memory id".to_string(),
+                            })?;
+                }
+            }
+            tx.commit().map_err(|e| MemoryError::StorageError {
+                source: Box::new(e),
+                message: "Failed to commit history deletion".to_string(),
+            })?;
+
+            Ok(removed)
+        })
+        .await
+        .map_err(|e| MemoryError::StorageError {
+            source: Box::new(e),
+            message: "Tokio task join error in delete_for_memory_ids".to_string(),
+        })?
+    }
+
     /// Delete all history records from the database.
     pub async fn reset(&self) -> Result<()> {
         let pool = self.pool.clone();
@@ -441,6 +526,70 @@ mod tests {
         let hy = mgr.get_history("mem-y").await.unwrap();
         assert!(hx.is_empty());
         assert!(hy.is_empty());
+    }
+
+    fn make_record_with_actor(
+        memory_id: &str,
+        actor: Option<&str>,
+        new: Option<&str>,
+    ) -> HistoryRecord {
+        HistoryRecord {
+            id: None,
+            memory_id: memory_id.to_string(),
+            old_memory: None,
+            new_memory: new.map(|s| s.to_string()),
+            event: HistoryEvent::Add,
+            created_at: "2026-01-01T00:00:00".to_string(),
+            updated_at: "2026-01-01T00:00:00".to_string(),
+            is_deleted: false,
+            actor_id: actor.map(|s| s.to_string()),
+            role: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_delete_for_actor_purges_only_that_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = HistoryManager::new(&make_config(&dir)).unwrap();
+
+        mgr.add_history(make_record_with_actor("m1", Some("alice"), Some("a-secret")))
+            .await
+            .unwrap();
+        mgr.add_history(make_record_with_actor("m2", Some("bob"), Some("b-data")))
+            .await
+            .unwrap();
+
+        let removed = mgr.delete_for_actor("alice").await.unwrap();
+        assert_eq!(removed, 1);
+
+        // Alice's plaintext content is gone; Bob's survives.
+        assert!(mgr.get_history("m1").await.unwrap().is_empty());
+        assert_eq!(mgr.get_history("m2").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_delete_for_memory_ids_purges_null_actor_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = HistoryManager::new(&make_config(&dir)).unwrap();
+
+        // ADD rows often have a NULL actor_id but still carry plaintext content.
+        mgr.add_history(make_record_with_actor("m1", None, Some("a-secret")))
+            .await
+            .unwrap();
+        mgr.add_history(make_record_with_actor("m2", None, Some("keep-me")))
+            .await
+            .unwrap();
+
+        let removed = mgr
+            .delete_for_memory_ids(&["m1".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(mgr.get_history("m1").await.unwrap().is_empty());
+        assert_eq!(mgr.get_history("m2").await.unwrap().len(), 1);
+
+        // Empty input is a no-op.
+        assert_eq!(mgr.delete_for_memory_ids(&[]).await.unwrap(), 0);
     }
 
     #[tokio::test]

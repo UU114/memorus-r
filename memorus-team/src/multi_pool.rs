@@ -183,10 +183,7 @@ mod tests {
 
     /// Helper to create a TeamSearchResult with given content and score.
     fn make_result(content: &str, score: f64) -> TeamSearchResult {
-        TeamSearchResult {
-            bullet: BulletMetadata::new(content.to_string()),
-            score,
-        }
+        TeamSearchResult::new(BulletMetadata::new(content.to_string()), score)
     }
 
     #[tokio::test]

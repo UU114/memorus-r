@@ -279,7 +279,13 @@ pub unsafe extern "C" fn memorus_search(
         {
             Ok(results) => {
                 let count = results.len() as u32;
-                let mut items: Vec<MemorusSearchItem> = results
+                // Collect into a boxed slice so the allocation's capacity equals its
+                // length. `memorus_free_search_results` reconstructs the Vec with
+                // capacity == length == count; a plain `Vec` from `.collect()` may
+                // over-allocate (capacity > length), which would make the allocator
+                // free a smaller block than was reserved — heap corruption. The boxed
+                // slice guarantees capacity == length, keeping the free path sound.
+                let items: Box<[MemorusSearchItem]> = results
                     .iter()
                     .map(|r| MemorusSearchItem {
                         id: str_to_c(&r.id),
@@ -287,8 +293,7 @@ pub unsafe extern "C" fn memorus_search(
                         score: r.score,
                     })
                     .collect();
-                let items_ptr = items.as_mut_ptr();
-                std::mem::forget(items);
+                let items_ptr = Box::into_raw(items) as *mut MemorusSearchItem;
                 Box::into_raw(Box::new(MemorusSearchResults {
                     items: items_ptr,
                     count,
@@ -524,6 +529,9 @@ pub unsafe extern "C" fn memorus_free_search_results(results: *mut MemorusSearch
         }
         let results = unsafe { Box::from_raw(results) };
         if !results.items.is_null() && results.count > 0 {
+            // Sound only because `memorus_search` allocates the items via
+            // `Box<[_]>` (capacity == length == count). Reconstructing the Vec
+            // with capacity == length frees exactly the block that was reserved.
             let items = unsafe {
                 Vec::from_raw_parts(results.items, results.count as usize, results.count as usize)
             };

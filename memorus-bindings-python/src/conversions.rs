@@ -11,10 +11,25 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyNone, PyString};
 
 use memorus_core::filter::{CompareOp, FilterExpression};
+use memorus_core::import_export::ImportResult;
 use memorus_core::memory::{
     AddResult, AddResultItem, HistoryEntry, MemoryEvent, SearchResult,
 };
-use memorus_core::models::{BulletMetadata, Scope};
+use memorus_core::models::{BulletMetadata, Scope, VerifiedStatus};
+
+use memorus_ace::curator::conflict::ConflictInfo;
+use memorus_ace::decay::DecaySweepResult;
+use memorus_ace::reflector::inbox::InboxCounts;
+use memorus_ace::topic::engine::TopicRunReport;
+use memorus_ace::topic::store::TopicPage;
+
+use memorus_core::models::Anchor;
+use memorus_core::purpose::PoolPurpose;
+use memorus_core::traits::verifier::VerificationOutcome;
+
+/// Metadata key under which a bullet's scope is encoded. Mirrors the Python
+/// `memorus_scope` convention so add()/export()/status() agree on the wire.
+pub(crate) const SCOPE_METADATA_KEY: &str = "memorus_scope";
 
 // ---------------------------------------------------------------------------
 // BulletMetadata -> Python dict
@@ -130,6 +145,14 @@ pub fn search_result_to_pydict<'py>(
     if let Some(trust) = result.trust_score {
         dict.set_item("trust_score", trust)?;
     }
+    // STORY-R103 — when the active verification policy dropped stale bullets
+    // from this search call, every surviving result carries the count so the
+    // shim can surface a "filtered N stale" hint. Mirror the core's
+    // skip-when-zero wire shape: omit the key entirely for the flag/demote
+    // (and verifier-off) paths so the pre-R103 dict shape is preserved.
+    if result.dropped_stale_count > 0 {
+        dict.set_item("dropped_stale_count", result.dropped_stale_count)?;
+    }
     Ok(dict)
 }
 
@@ -214,6 +237,379 @@ fn add_result_item_to_pydict<'py>(
 }
 
 // ---------------------------------------------------------------------------
+// High-level operation results -> Python objects
+// ---------------------------------------------------------------------------
+
+/// Build the `status()` result dict from an already-loaded bullet corpus.
+///
+/// Shape mirrors `memorus.core.memory.Memory.status`:
+/// `{total, ace_enabled, sections, knowledge_types, avg_decay_weight}`.
+/// `sections` and `knowledge_types` are count maps keyed by the bullet's serde
+/// enum string; `avg_decay_weight` is rounded to 2 decimals (0.0 when empty).
+pub(crate) fn status_to_pydict<'py>(
+    py: Python<'py>,
+    bullets: &[BulletMetadata],
+    ace_enabled: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut sections: HashMap<String, u64> = HashMap::new();
+    let mut knowledge_types: HashMap<String, u64> = HashMap::new();
+    let mut total_decay: f64 = 0.0;
+
+    for bullet in bullets {
+        // Reuse the same serde-string forms emitted by bullet_to_pydict so the
+        // distribution keys match the per-bullet `section`/`knowledge_type`.
+        let section = serde_json::to_value(&bullet.section)
+            .unwrap_or_default()
+            .as_str()
+            .unwrap_or("general")
+            .to_string();
+        let ktype = serde_json::to_value(&bullet.knowledge_type)
+            .unwrap_or_default()
+            .as_str()
+            .unwrap_or("method")
+            .to_string();
+        *sections.entry(section).or_insert(0) += 1;
+        *knowledge_types.entry(ktype).or_insert(0) += 1;
+        total_decay += bullet.decay_weight;
+    }
+
+    let count = bullets.len();
+    let avg_decay = if count > 0 {
+        // Match the Python side's round(.., 2).
+        let raw = total_decay / count as f64;
+        (raw * 100.0).round() / 100.0
+    } else {
+        0.0
+    };
+
+    let dict = PyDict::new(py);
+    dict.set_item("total", count)?;
+    dict.set_item("ace_enabled", ace_enabled)?;
+
+    let sections_dict = PyDict::new(py);
+    for (k, v) in &sections {
+        sections_dict.set_item(k, v)?;
+    }
+    dict.set_item("sections", sections_dict)?;
+
+    let ktypes_dict = PyDict::new(py);
+    for (k, v) in &knowledge_types {
+        ktypes_dict.set_item(k, v)?;
+    }
+    dict.set_item("knowledge_types", ktypes_dict)?;
+    dict.set_item("avg_decay_weight", avg_decay)?;
+    Ok(dict)
+}
+
+/// Build the `export(format="json")` envelope dict.
+///
+/// Shape mirrors `memorus.core.memory.Memory.export`:
+/// `{version, exported_at, total, memories}` where `memories` is the same
+/// list-of-dicts produced by [`bullets_to_pylist`].
+pub(crate) fn export_json_to_pydict<'py>(
+    py: Python<'py>,
+    bullets: &[BulletMetadata],
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("version", "1.0")?;
+    dict.set_item("exported_at", chrono::Utc::now().to_rfc3339())?;
+    dict.set_item("total", bullets.len())?;
+    dict.set_item("memories", bullets_to_pylist(py, bullets)?)?;
+    Ok(dict)
+}
+
+/// Build the `import_data()` result dict from an [`ImportResult`].
+///
+/// Shape mirrors `memorus.core.memory.Memory.import_data`:
+/// `{imported, skipped, merged}`. The core `ImportResult` has no separate
+/// "merged" counter (dedupe surfaces as `skipped`), so `merged` is reported as
+/// 0 to keep the contract's three-key shape intact.
+pub(crate) fn import_result_to_pydict<'py>(
+    py: Python<'py>,
+    result: &ImportResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("imported", result.imported)?;
+    dict.set_item("skipped", result.skipped)?;
+    dict.set_item("merged", 0usize)?;
+    Ok(dict)
+}
+
+/// Build the `run_decay_sweep()` result dict from a [`DecaySweepResult`].
+///
+/// Shape mirrors `memorus.core.memory.Memory.run_decay_sweep`:
+/// `{updated, archived, permanent, unchanged, errors}`. All four classifier
+/// buckets are reported as counts; `errors` is a (currently always empty) list
+/// so callers can append per-bullet write failures from the Bind stage.
+///
+/// `unchanged` counts updated bullets whose recomputed weight equals the prior
+/// stored weight (sweep emits every active bullet as an update), so the Python
+/// distinction between "rewritten" and "no-op" rows is preserved.
+pub(crate) fn decay_sweep_to_pydict<'py>(
+    py: Python<'py>,
+    result: &DecaySweepResult,
+) -> PyResult<Bound<'py, PyDict>> {
+    let unchanged = result
+        .updated
+        .iter()
+        .filter(|u| (u.old_weight - u.new_weight).abs() < f64::EPSILON)
+        .count();
+    let updated = result.updated.len().saturating_sub(unchanged);
+
+    let dict = PyDict::new(py);
+    dict.set_item("updated", updated)?;
+    dict.set_item("archived", result.archived.len())?;
+    dict.set_item("permanent", result.permanent.len())?;
+    dict.set_item("unchanged", unchanged)?;
+    dict.set_item("errors", PyList::empty(py))?;
+    Ok(dict)
+}
+
+/// Convert a single `ConflictInfo` to a Python dict.
+///
+/// Keys mirror `memorus.core.engines.curator.conflict.Conflict`:
+/// `memory_a_content`, `memory_b_id`, `memory_b_content`, `similarity`,
+/// `reason`, and the snake_case `conflict_type` wire string.
+pub(crate) fn conflict_to_pydict<'py>(
+    py: Python<'py>,
+    conflict: &ConflictInfo,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("memory_a_content", &conflict.candidate_content)?;
+    dict.set_item("memory_b_id", conflict.existing_id.to_string())?;
+    dict.set_item("memory_b_content", &conflict.existing_content)?;
+    dict.set_item("similarity", conflict.similarity)?;
+    dict.set_item("reason", &conflict.reason)?;
+    dict.set_item("conflict_type", conflict.conflict_type.as_wire_str())?;
+    Ok(dict)
+}
+
+/// Convert a slice of `ConflictInfo` to a Python list of dicts.
+pub(crate) fn conflicts_to_pylist<'py>(
+    py: Python<'py>,
+    conflicts: &[ConflictInfo],
+) -> PyResult<Bound<'py, PyList>> {
+    let items: Vec<Bound<'py, PyDict>> = conflicts
+        .iter()
+        .map(|c| conflict_to_pydict(py, c))
+        .collect::<PyResult<Vec<_>>>()?;
+    PyList::new(py, items)
+}
+
+// ---------------------------------------------------------------------------
+// Deep-ACE command results -> Python objects
+// ---------------------------------------------------------------------------
+
+/// Map a [`VerifiedStatus`] to its serde wire string ("verified" / "stale" /
+/// "unverifiable" / "not_applicable"), matching the Python `VerifiedStatus`.
+pub(crate) fn verified_status_wire(status: VerifiedStatus) -> String {
+    match serde_json::to_value(status) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => String::new(),
+    }
+}
+
+/// Build a single per-bullet verify outcome dict.
+///
+/// Shape: `{id, status, trust_score, verified_at, anchors_added}` where
+/// `status` is the wire string, `trust_score` is `None` for NotApplicable, and
+/// `anchors_added` is the count of anchors rehydrated onto this bullet (0 when
+/// the rehydrate phase was off or found nothing).
+pub(crate) fn verify_outcome_to_pydict<'py>(
+    py: Python<'py>,
+    id: &str,
+    outcome: &VerificationOutcome,
+    anchors_added: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("id", id)?;
+    dict.set_item("status", verified_status_wire(outcome.verified_status))?;
+    match outcome.trust_score {
+        Some(t) => dict.set_item("trust_score", t)?,
+        None => dict.set_item("trust_score", py.None())?,
+    }
+    dict.set_item("verified_at", outcome.verified_at.to_rfc3339())?;
+    dict.set_item("anchors_added", anchors_added)?;
+    Ok(dict)
+}
+
+/// Build the `verify()` summary dict.
+///
+/// Mirrors the Rust CLI verify report counters plus a `per_bullet` list and a
+/// `persisted` flag. `outcomes` pairs each verified bullet id with its outcome
+/// and the per-bullet anchors-added count. Counters are derived from the
+/// outcome statuses so the summary and the per-bullet list never disagree.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_summary_to_pydict<'py>(
+    py: Python<'py>,
+    outcomes: &[(String, VerificationOutcome, usize)],
+    anchors_added_total: u64,
+    elapsed_ms: u64,
+    persisted: bool,
+    persist_note: Option<&str>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    let (mut verified, mut stale, mut unverifiable, mut not_applicable) = (0u64, 0u64, 0u64, 0u64);
+    let per_bullet: Vec<Bound<'py, PyDict>> = outcomes
+        .iter()
+        .map(|(id, outcome, added)| {
+            match outcome.verified_status {
+                VerifiedStatus::Verified => verified += 1,
+                VerifiedStatus::Stale => stale += 1,
+                VerifiedStatus::Unverifiable => unverifiable += 1,
+                VerifiedStatus::NotApplicable => not_applicable += 1,
+            }
+            verify_outcome_to_pydict(py, id, outcome, *added)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+
+    dict.set_item("verified", verified)?;
+    dict.set_item("stale", stale)?;
+    dict.set_item("unverifiable", unverifiable)?;
+    dict.set_item("not_applicable", not_applicable)?;
+    dict.set_item("anchors_added", anchors_added_total)?;
+    dict.set_item("elapsed_ms", elapsed_ms)?;
+    dict.set_item("persisted", persisted)?;
+    if let Some(note) = persist_note {
+        dict.set_item("persist_note", note)?;
+    }
+    dict.set_item("per_bullet", PyList::new(py, per_bullet)?)?;
+    Ok(dict)
+}
+
+/// Build the `inbox_status()` dict.
+///
+/// Shape mirrors the CLI inbox status JSON:
+/// `{path, pending, in_progress, consumed_last_hour, skipped, total}`.
+pub(crate) fn inbox_counts_to_pydict<'py>(
+    py: Python<'py>,
+    path: &str,
+    counts: &InboxCounts,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("path", path)?;
+    dict.set_item("pending", counts.pending)?;
+    dict.set_item("in_progress", counts.in_progress)?;
+    dict.set_item("consumed_last_hour", counts.consumed_last_hour)?;
+    dict.set_item("skipped", counts.skipped)?;
+    dict.set_item("total", counts.total)?;
+    Ok(dict)
+}
+
+/// Convert a [`TopicPage`] to a Python dict.
+///
+/// Shape mirrors the CLI `topics list --json` row:
+/// `{id, slug, title, summary, bullet_count, bullet_ids, source_hash,
+/// model_hash, created_at, updated_at}`.
+pub(crate) fn topic_page_to_pydict<'py>(
+    py: Python<'py>,
+    page: &TopicPage,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("id", &page.id)?;
+    dict.set_item("slug", &page.slug)?;
+    dict.set_item("title", &page.title)?;
+    dict.set_item("summary", &page.summary)?;
+    dict.set_item("bullet_count", page.bullet_ids.len())?;
+    dict.set_item("bullet_ids", vec_str_to_pylist(py, &page.bullet_ids)?)?;
+    dict.set_item("source_hash", &page.source_hash)?;
+    dict.set_item("model_hash", &page.model_hash)?;
+    dict.set_item("created_at", page.created_at.to_rfc3339())?;
+    dict.set_item("updated_at", page.updated_at.to_rfc3339())?;
+    Ok(dict)
+}
+
+/// Convert a slice of [`TopicPage`] to a Python list of dicts.
+pub(crate) fn topic_pages_to_pylist<'py>(
+    py: Python<'py>,
+    pages: &[TopicPage],
+) -> PyResult<Bound<'py, PyList>> {
+    let items: Vec<Bound<'py, PyDict>> = pages
+        .iter()
+        .map(|p| topic_page_to_pydict(py, p))
+        .collect::<PyResult<Vec<_>>>()?;
+    PyList::new(py, items)
+}
+
+/// Build the `topics_regen()` report dict from a [`TopicRunReport`].
+///
+/// Shape mirrors the CLI `topics regen --json`.
+pub(crate) fn topic_run_report_to_pydict<'py>(
+    py: Python<'py>,
+    report: &TopicRunReport,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("clusters_found", report.clusters_found)?;
+    dict.set_item("pages_created", report.pages_created)?;
+    dict.set_item("pages_updated", report.pages_updated)?;
+    dict.set_item("pages_unchanged", report.pages_unchanged)?;
+    dict.set_item("orphan_candidates", vec_str_to_pylist(py, &report.orphan_candidates)?)?;
+    dict.set_item("llm_calls", report.llm_calls)?;
+    dict.set_item("fallback_calls", report.fallback_calls)?;
+    dict.set_item("duration_seconds", report.duration_seconds)?;
+    Ok(dict)
+}
+
+/// Build a `purpose_show()` dict from a resolved [`PoolPurpose`].
+///
+/// Shape mirrors the CLI `purpose show --json`:
+/// `{scope, keywords, excluded_topics, intent_body, source_path,
+/// nominate_threshold}`. The caller decides whether to return this (non-empty)
+/// or `None` (empty purpose).
+pub(crate) fn purpose_to_pydict<'py>(
+    py: Python<'py>,
+    purpose: &PoolPurpose,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("scope", &purpose.scope)?;
+    dict.set_item("keywords", vec_str_to_pylist(py, &purpose.keywords)?)?;
+    dict.set_item("excluded_topics", vec_str_to_pylist(py, &purpose.excluded_topics)?)?;
+    dict.set_item("intent_body", &purpose.intent_body)?;
+    match &purpose.source_path {
+        Some(p) => dict.set_item("source_path", p.display().to_string())?,
+        None => dict.set_item("source_path", py.None())?,
+    }
+    dict.set_item("nominate_threshold", purpose.nominate_threshold)?;
+    Ok(dict)
+}
+
+/// Build the `purpose_check()` dict.
+///
+/// Shape mirrors the CLI `purpose check --json`:
+/// `{bullet_id, base_score, adjusted_score, keyword_hits, exclusion_hits,
+/// purpose_empty}`.
+pub(crate) fn purpose_check_to_pydict<'py>(
+    py: Python<'py>,
+    bullet_id: &str,
+    base_score: f64,
+    adjusted_score: f64,
+    keyword_hits: &[String],
+    exclusion_hits: &[String],
+    purpose_empty: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("bullet_id", bullet_id)?;
+    dict.set_item("base_score", base_score)?;
+    dict.set_item("adjusted_score", adjusted_score)?;
+    dict.set_item("keyword_hits", vec_str_to_pylist(py, keyword_hits)?)?;
+    dict.set_item("exclusion_hits", vec_str_to_pylist(py, exclusion_hits)?)?;
+    dict.set_item("purpose_empty", purpose_empty)?;
+    Ok(dict)
+}
+
+/// Convert a `serde_json::Value` to a Python object (public re-export of the
+/// internal recursive converter, used by review_list to surface raw JSONL rows).
+pub(crate) fn json_value_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<PyObject> {
+    json_value_to_pyobject(py, value)
+}
+
+// Compile-time witness that the Anchor type round-tripped by verify stays in
+// scope (the verify methods build per-bullet anchor lists from it).
+const _: fn() = || {
+    let _: Anchor;
+};
+
+// ---------------------------------------------------------------------------
 // Python dict -> metadata HashMap<String, Value>
 // ---------------------------------------------------------------------------
 
@@ -288,6 +684,12 @@ pub fn pydict_to_filter(dict: &Bound<'_, PyDict>) -> PyResult<FilterExpression> 
             PyValueError::new_err("Filter dict must have 'field', 'op', 'value' or 'AND'/'OR'/'NOT'")
         })?
         .extract::<String>()?;
+    // Reject injection-bearing field names at the untrusted boundary (fail-closed).
+    if !FilterExpression::is_safe_field_name(&field) {
+        return Err(PyValueError::new_err(format!(
+            "Invalid filter field name '{field}': only letters, digits, '_' and '.' are allowed"
+        )));
+    }
 
     let op_str = dict
         .get_item("op")?
@@ -313,6 +715,11 @@ pub struct SearchParams {
     pub limit: Option<usize>,
     pub filter: Option<FilterExpression>,
     pub threshold: Option<f64>,
+    /// Offline team-pool JSONL path for the `scope="team:NAME"` shadow-merge
+    /// read-path. `MemorusConfig` has no `[team]` section, so the path is
+    /// supplied per-search here; `None` falls back to the
+    /// `.ace/playbook.jsonl` convention (see `team::resolve_team_pool_path`).
+    pub team_pool_path: Option<String>,
 }
 
 /// Parse a Python dict into search parameters (top_k, min_score, filter).
@@ -337,10 +744,16 @@ pub fn pydict_to_search_params(dict: &Bound<'_, PyDict>) -> PyResult<SearchParam
         None => None,
     };
 
+    let team_pool_path = match dict.get_item("team_pool_path")? {
+        Some(v) => Some(v.extract::<String>()?),
+        None => None,
+    };
+
     Ok(SearchParams {
         limit,
         filter,
         threshold,
+        team_pool_path,
     })
 }
 
@@ -351,19 +764,109 @@ pub fn pydict_to_search_params(dict: &Bound<'_, PyDict>) -> PyResult<SearchParam
 /// Parse a Python dict into a MemorusConfig, merging with defaults.
 ///
 /// Supports top-level keys: "memory", "ace", "privacy", "integration", "daemon".
-/// Each sub-dict maps to its corresponding config struct.
+/// Each sub-dict maps to its corresponding config struct, and every nested
+/// field (the 11 named sub-configs: vector_store / embedding / llm / history
+/// under `memory`; reflector / curator / decay / retrieval / consolidate /
+/// topics / verification under `ace`) deserializes through serde's default
+/// handling for any omitted key.
+///
+/// The Python public contract also exposes a flat `ace_enabled` convenience
+/// key; it is normalized here into `ace.enabled` so the serde round-trip below
+/// stays the single source of truth for the config shape.
 pub fn pydict_to_config(dict: &Bound<'_, PyDict>) -> PyResult<memorus_core::config::MemorusConfig> {
     // Serialize the dict to JSON, then deserialize into MemorusConfig.
     // This leverages serde's default handling for missing fields.
-    let json_value = pyany_to_json_value(dict.as_any())?;
+    let mut json_value = pyany_to_json_value(dict.as_any())?;
+    normalize_config_aliases(&mut json_value);
     serde_json::from_value(json_value).map_err(|e| {
         PyValueError::new_err(format!("Invalid config dict: {e}"))
     })
 }
 
+/// Fold Python-contract convenience aliases into their canonical config path.
+///
+/// Currently maps the flat `ace_enabled` top-level key onto `ace.enabled`.
+/// An explicit `ace.enabled` already present in the dict takes precedence and
+/// the alias is dropped to avoid a contradictory double-source.
+fn normalize_config_aliases(value: &mut serde_json::Value) {
+    let serde_json::Value::Object(map) = value else {
+        return;
+    };
+    if let Some(ace_enabled) = map.remove("ace_enabled") {
+        let ace_entry = map
+            .entry("ace".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        if let serde_json::Value::Object(ace_map) = ace_entry {
+            ace_map.entry("enabled".to_string()).or_insert(ace_enabled);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Convert the core `config::DecayConfig` into the ace `decay::DecayConfig`.
+///
+/// The canonical field mapping now lives in
+/// [`memorus_ace::pipeline::decay_config_from_core`]; this thin wrapper simply
+/// delegates so the two crates share a single drift-proof implementation.
+/// Retained as a `pub(crate)` shim only because `async_memory.rs` still calls
+/// it through this module — callers are migrating to the ace function directly.
+pub(crate) fn core_decay_to_ace(
+    core: &memorus_core::config::DecayConfig,
+) -> memorus_ace::decay::DecayConfig {
+    memorus_ace::pipeline::decay_config_from_core(core)
+}
+
+/// Filter a loaded bullet corpus down to a single Python scope.
+///
+/// Resolution order for a bullet's effective scope (most authoritative first):
+/// 1. the typed `bullet.scope` field (now stamped by `add_with_options` on the
+///    write path — the canonical carrier);
+/// 2. the legacy `bullet.metadata[SCOPE_METADATA_KEY]` string written by
+///    [`inject_scope_metadata`] for rows added before the field was wired;
+/// 3. `"global"` for fully untagged legacy rows.
+///
+/// `"global"` therefore matches bullets explicitly tagged global AND untagged
+/// legacy bullets, so the default scope behaves as a catch-all rather than
+/// excluding pre-scope data.
+pub(crate) fn filter_bullets_by_scope(
+    bullets: Vec<BulletMetadata>,
+    scope: &str,
+) -> PyResult<Vec<BulletMetadata>> {
+    // Validate + canonicalize the requested scope string up front.
+    let canonical = scope_to_string(&parse_scope_string(scope)?);
+    let is_global = canonical == "global";
+    Ok(bullets
+        .into_iter()
+        .filter(|b| {
+            // 1. Prefer the typed scope field when it is non-default OR the
+            //    bullet carries no legacy metadata tag. A bullet whose field is
+            //    Global but which has a non-global metadata tag is treated as a
+            //    legacy row (field left at default), so fall through to (2).
+            let field_scope = scope_to_string(&b.scope);
+            let meta_scope = match b.metadata.get(SCOPE_METADATA_KEY) {
+                Some(serde_json::Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            };
+            let effective = match (field_scope.as_str(), meta_scope) {
+                // Field carries a real (non-global) scope: authoritative.
+                (f, _) if f != "global" => f.to_string(),
+                // Field is global but a legacy metadata tag exists: trust it.
+                ("global", Some(m)) => m.to_string(),
+                // Field is global, no tag: genuinely global (or untagged).
+                _ => "global".to_string(),
+            };
+            if effective == canonical {
+                true
+            } else {
+                // Untagged-and-global rows still match the default scope.
+                is_global && effective == "global"
+            }
+        })
+        .collect())
+}
 
 /// Convert a Scope enum to a Python-friendly string.
 fn scope_to_string(scope: &Scope) -> String {
@@ -372,6 +875,69 @@ fn scope_to_string(scope: &Scope) -> String {
         Scope::Project(name) => format!("project:{name}"),
         Scope::Team(name) => format!("team:{name}"),
     }
+}
+
+/// Parse a Python scope string ("global" / "project:NAME" / "team:NAME") into
+/// the canonical `Scope` enum.
+///
+/// An empty or `"global"` string maps to `Scope::Global`. A bare prefix with
+/// no name (e.g. `"project:"`) is rejected so callers cannot silently create
+/// an unnamed project/team scope.
+pub(crate) fn parse_scope_string(scope: &str) -> PyResult<Scope> {
+    if scope.is_empty() || scope == "global" {
+        return Ok(Scope::Global);
+    }
+    if let Some(name) = scope.strip_prefix("project:") {
+        if name.is_empty() {
+            return Err(PyValueError::new_err("scope 'project:' is missing a name"));
+        }
+        return Ok(Scope::Project(name.to_string()));
+    }
+    if let Some(name) = scope.strip_prefix("team:") {
+        if name.is_empty() {
+            return Err(PyValueError::new_err("scope 'team:' is missing a name"));
+        }
+        return Ok(Scope::Team(name.to_string()));
+    }
+    Err(PyValueError::new_err(format!(
+        "Unknown scope: '{scope}'. Expected 'global', 'project:NAME', or 'team:NAME'"
+    )))
+}
+
+/// Inject a scope string into an add()-bound metadata map.
+///
+/// The scope is validated via [`parse_scope_string`] then re-encoded to its
+/// canonical string form under [`SCOPE_METADATA_KEY`], so storage and the
+/// later export/status scope filters all read the same value. `"global"` is
+/// still written explicitly to keep the metadata self-describing.
+pub(crate) fn inject_scope_metadata(
+    metadata: &mut HashMap<String, serde_json::Value>,
+    scope: &str,
+) -> PyResult<()> {
+    let parsed = parse_scope_string(scope)?;
+    metadata.insert(
+        SCOPE_METADATA_KEY.to_string(),
+        serde_json::Value::String(scope_to_string(&parsed)),
+    );
+    Ok(())
+}
+
+/// Build a `FilterExpression` selecting bullets in the given scope, with
+/// union semantics for non-Global scopes.
+///
+/// Delegates to [`memorus_core::filter::scope_union_filter`] so a project /
+/// team search also matches the Global pool (project ∪ global, team ∪ global),
+/// matching the core add/search semantics and the Python generator behavior
+/// (generator/engine.py:150-154). `Global` stays a single `Eq` on `"global"`.
+///
+/// The expression matches on the canonical `scope` field via its serde JSON
+/// form (`"global"` for Global, `{"project":"NAME"}` / `{"team":"NAME"}`
+/// otherwise — `Scope` is `rename_all = "lowercase"`), so it lines up with
+/// `FilterExpression`'s `extract_field("scope")` path rather than the Python
+/// `"project:NAME"` string form.
+pub(crate) fn scope_to_filter(scope: &str) -> PyResult<FilterExpression> {
+    let parsed = parse_scope_string(scope)?;
+    Ok(memorus_core::filter::scope_union_filter(&parsed))
 }
 
 /// Convert a MemoryEvent to a string.
@@ -532,6 +1098,136 @@ mod tests {
             scope_to_string(&Scope::Team("my-team".to_string())),
             "team:my-team"
         );
+    }
+
+    #[test]
+    fn test_parse_scope_string() {
+        assert!(matches!(parse_scope_string("global").unwrap(), Scope::Global));
+        assert!(matches!(parse_scope_string("").unwrap(), Scope::Global));
+        assert!(matches!(
+            parse_scope_string("project:p").unwrap(),
+            Scope::Project(n) if n == "p"
+        ));
+        assert!(matches!(
+            parse_scope_string("team:t").unwrap(),
+            Scope::Team(n) if n == "t"
+        ));
+        assert!(parse_scope_string("project:").is_err());
+        assert!(parse_scope_string("bogus").is_err());
+    }
+
+    #[test]
+    fn test_inject_scope_metadata() {
+        let mut meta = HashMap::new();
+        inject_scope_metadata(&mut meta, "project:demo").unwrap();
+        assert_eq!(
+            meta[SCOPE_METADATA_KEY],
+            serde_json::Value::String("project:demo".to_string())
+        );
+    }
+
+    #[test]
+    fn test_scope_to_filter() {
+        // Project/Team now use union semantics: Or([Eq scope=X, Eq scope=global]).
+        // The first arm carries the serde JSON object form, not "project:NAME".
+        match scope_to_filter("project:demo").unwrap() {
+            FilterExpression::Or(arms) => {
+                assert_eq!(arms.len(), 2);
+                match &arms[0] {
+                    FilterExpression::Comparison { field, op, value } => {
+                        assert_eq!(field, "scope");
+                        assert_eq!(*op, CompareOp::Eq);
+                        assert_eq!(*value, serde_json::json!({ "project": "demo" }));
+                    }
+                    _ => panic!("Expected Comparison arm[0]"),
+                }
+                match &arms[1] {
+                    FilterExpression::Comparison { value, .. } => {
+                        assert_eq!(*value, serde_json::Value::String("global".to_string()));
+                    }
+                    _ => panic!("Expected Comparison arm[1]"),
+                }
+            }
+            _ => panic!("Expected Or for project scope"),
+        }
+        // Global stays a single Eq (no union with itself).
+        match scope_to_filter("global").unwrap() {
+            FilterExpression::Comparison { value, .. } => {
+                assert_eq!(value, serde_json::Value::String("global".to_string()));
+            }
+            _ => panic!("Expected Comparison"),
+        }
+    }
+
+    #[test]
+    fn test_scope_to_filter_project_is_union() {
+        // A team scope is also a union (team ∪ global).
+        match scope_to_filter("team:alpha").unwrap() {
+            FilterExpression::Or(arms) => {
+                assert_eq!(arms.len(), 2);
+                match &arms[0] {
+                    FilterExpression::Comparison { value, .. } => {
+                        assert_eq!(*value, serde_json::json!({ "team": "alpha" }));
+                    }
+                    _ => panic!("Expected Comparison arm[0]"),
+                }
+                match &arms[1] {
+                    FilterExpression::Comparison { value, .. } => {
+                        assert_eq!(*value, serde_json::Value::String("global".to_string()));
+                    }
+                    _ => panic!("Expected Comparison arm[1]"),
+                }
+            }
+            _ => panic!("Expected Or for team scope"),
+        }
+    }
+
+    #[test]
+    fn test_filter_bullets_by_scope_reads_bullet_scope_field() {
+        // A bullet whose typed scope field is Project("demo") (no legacy
+        // metadata tag) must be selected by a project:demo filter and excluded
+        // from project:other, proving the field — not just metadata — is read.
+        let mut demo = BulletMetadata::new("demo content".to_string());
+        demo.scope = Scope::Project("demo".to_string());
+        let mut other = BulletMetadata::new("other content".to_string());
+        other.scope = Scope::Project("other".to_string());
+        let global = BulletMetadata::new("global content".to_string());
+
+        let corpus = vec![demo.clone(), other.clone(), global.clone()];
+        let kept = filter_bullets_by_scope(corpus, "project:demo").unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].content, "demo content");
+
+        // Global filter sees the global bullet (and untagged-global rows).
+        let corpus2 = vec![demo, other, global];
+        let kept_global = filter_bullets_by_scope(corpus2, "global").unwrap();
+        assert_eq!(kept_global.len(), 1);
+        assert_eq!(kept_global[0].content, "global content");
+    }
+
+    #[test]
+    fn test_filter_bullets_by_scope_falls_back_to_metadata() {
+        // Legacy row: field left at default Global, scope only in metadata.
+        let mut legacy = BulletMetadata::new("legacy demo".to_string());
+        legacy.metadata.insert(
+            SCOPE_METADATA_KEY.to_string(),
+            serde_json::Value::String("project:demo".to_string()),
+        );
+        let kept = filter_bullets_by_scope(vec![legacy], "project:demo").unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].content, "legacy demo");
+    }
+
+    #[test]
+    fn test_normalize_config_aliases_ace_enabled() {
+        let mut v = serde_json::json!({ "ace_enabled": false });
+        normalize_config_aliases(&mut v);
+        assert_eq!(v, serde_json::json!({ "ace": { "enabled": false } }));
+
+        // Explicit ace.enabled wins over the alias.
+        let mut v2 = serde_json::json!({ "ace_enabled": false, "ace": { "enabled": true } });
+        normalize_config_aliases(&mut v2);
+        assert_eq!(v2["ace"]["enabled"], serde_json::Value::Bool(true));
     }
 
     #[test]

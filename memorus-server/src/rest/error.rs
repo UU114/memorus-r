@@ -56,10 +56,19 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        // 5xx responses may carry internal detail (including upstream HTTP
+        // bodies). Log the real error server-side but return a generic body
+        // to the client to avoid leaking internal information.
+        let message = if self.status.is_server_error() {
+            tracing::error!(status = %self.status, detail = %self.message, "internal server error");
+            "internal server error".to_string()
+        } else {
+            self.message
+        };
         let body = ErrorBody {
             error: ErrorDetail {
                 code: self.status.as_u16(),
-                message: self.message,
+                message,
             },
         };
         (self.status, axum::Json(body)).into_response()

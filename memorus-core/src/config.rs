@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::error::{MemoryError, Result};
+use crate::traits::LlmConfig;
 
 // ---------------------------------------------------------------------------
 // Default-value helper functions
@@ -37,14 +38,42 @@ fn default_max_content_length() -> usize {
 fn default_dedup_threshold() -> f64 {
     0.9
 }
-fn default_decay_rate() -> f64 {
-    0.01
+fn default_conflict_sim_min() -> f64 {
+    0.5
 }
-fn default_recall_boost() -> f64 {
+fn default_conflict_sim_max() -> f64 {
+    0.8
+}
+fn default_min_score() -> f64 {
+    30.0
+}
+fn default_max_code_lines() -> usize {
+    3
+}
+fn default_scope_boost() -> f64 {
+    1.5
+}
+// Ebbinghaus decay defaults — bridged via memorus_ace::config_bridge into
+// `decay::DecayConfig`, which the decay engine actually consumes. The bridge is
+// the single source of truth; these constants flow into the ace defaults.
+// See README `[ace.decay]` documentation.
+fn default_half_life() -> f64 {
+    30.0
+}
+fn default_boost_factor() -> f64 {
     0.1
+}
+fn default_protection_days() -> f64 {
+    7.0
+}
+fn default_permanent_threshold() -> u32 {
+    15
 }
 fn default_archive_threshold() -> f64 {
-    0.1
+    0.02
+}
+fn default_recall_boost_enabled() -> bool {
+    true
 }
 fn default_sweep_interval_secs() -> u64 {
     3600
@@ -167,13 +196,70 @@ impl MemorusConfig {
             });
         }
 
-        if !(0.0..=1.0).contains(&self.ace.decay.base_decay_rate) {
+        if self.ace.decay.half_life <= 0.0 {
             return Err(MemoryError::ConfigError {
                 message: format!(
-                    "base_decay_rate must be 0.0-1.0, got {}",
-                    self.ace.decay.base_decay_rate
+                    "half_life must be > 0.0, got {}",
+                    self.ace.decay.half_life
                 ),
             });
+        }
+
+        if !(0.0..=1.0).contains(&self.ace.decay.archive_threshold) {
+            return Err(MemoryError::ConfigError {
+                message: format!(
+                    "archive_threshold must be 0.0-1.0, got {}",
+                    self.ace.decay.archive_threshold
+                ),
+            });
+        }
+
+        // Reflector instructivity gate (0-100 score domain). Matches the
+        // Python `ReflectorConfig.min_score` range.
+        if !(0.0..=100.0).contains(&self.ace.reflector.min_score) {
+            return Err(MemoryError::ConfigError {
+                message: format!(
+                    "min_score must be 0.0-100.0, got {}",
+                    self.ace.reflector.min_score
+                ),
+            });
+        }
+
+        // Conflict-detection range bounds. Like Python, we only range-check
+        // each in 0.0..=1.0 and do NOT enforce min<=max<=dedup ordering.
+        if !(0.0..=1.0).contains(&self.ace.curator.conflict_similarity_min) {
+            return Err(MemoryError::ConfigError {
+                message: format!(
+                    "conflict_similarity_min must be 0.0-1.0, got {}",
+                    self.ace.curator.conflict_similarity_min
+                ),
+            });
+        }
+        if !(0.0..=1.0).contains(&self.ace.curator.conflict_similarity_max) {
+            return Err(MemoryError::ConfigError {
+                message: format!(
+                    "conflict_similarity_max must be 0.0-1.0, got {}",
+                    self.ace.curator.conflict_similarity_max
+                ),
+            });
+        }
+
+        if self.ace.retrieval.scope_boost < 1.0 {
+            return Err(MemoryError::ConfigError {
+                message: format!(
+                    "scope_boost must be >= 1.0, got {}",
+                    self.ace.retrieval.scope_boost
+                ),
+            });
+        }
+
+        // Legacy Python scheduling key: accepted under deny_unknown_fields but
+        // never consumed by the Rust scheduler. Warn once so operators migrate.
+        if self.ace.decay.sweep_on_session_end.is_some() {
+            tracing::warn!(
+                "legacy Python key accepted and ignored; use [ace.decay] \
+                 sweep_interval_secs"
+            );
         }
 
         Ok(())
@@ -232,17 +318,6 @@ pub struct EmbeddingConfig {
     pub api_key: Option<String>,
     pub base_url: Option<String>,
     pub dimensions: Option<usize>,
-}
-
-/// LLM provider configuration.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct LlmConfig {
-    pub provider: String,
-    pub model: Option<String>,
-    pub api_key: Option<String>,
-    pub base_url: Option<String>,
-    pub temperature: Option<f64>,
-    pub max_tokens: Option<u32>,
 }
 
 /// Conversation history storage configuration.
@@ -307,6 +382,12 @@ impl Default for AceConfig {
 }
 
 /// Reflector stage configuration.
+///
+/// KNOWN DIVERGENCE (parity): `mode` defaults to "rules" here vs the Python
+/// "hybrid". This is intentional — the Rust reflector has no LLM provider
+/// wired in, so forcing "hybrid"/"llm" would not enable distillation; the
+/// Python shim does NOT forward this default mismatch and each side keeps its
+/// own runtime-appropriate value.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReflectorConfig {
     /// Reflector mode: "rules", "hybrid", or "llm".
@@ -316,6 +397,13 @@ pub struct ReflectorConfig {
     pub max_bullets: usize,
     #[serde(default = "default_max_content_length")]
     pub max_content_length: usize,
+    /// Minimum instructivity score (0-100) to keep a candidate. Bridged into
+    /// the ace reflector's `score_threshold` (rounded + clamped to u8).
+    #[serde(default = "default_min_score")]
+    pub min_score: f64,
+    /// Maximum code lines kept in a distilled bullet (Python parity).
+    #[serde(default = "default_max_code_lines")]
+    pub max_code_lines: usize,
     /// Delayed batch-distillation settings (STORY-R095).
     #[serde(default)]
     pub batch: ReflectorBatchConfig,
@@ -327,6 +415,8 @@ impl Default for ReflectorConfig {
             mode: default_reflector_mode(),
             max_bullets: default_max_bullets(),
             max_content_length: default_max_content_length(),
+            min_score: default_min_score(),
+            max_code_lines: default_max_code_lines(),
             batch: ReflectorBatchConfig::default(),
         }
     }
@@ -410,12 +500,27 @@ impl Default for ReflectorBatchConfig {
 }
 
 /// Curator stage configuration.
+///
+/// `similarity_threshold` is accepted as a load-only serde alias for
+/// `dedup_threshold` so Python-era TOML/dicts deserialize unchanged; the
+/// canonical name is always emitted on serialization.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CuratorConfig {
-    #[serde(default = "default_dedup_threshold")]
+    #[serde(default = "default_dedup_threshold", alias = "similarity_threshold")]
     pub dedup_threshold: f64,
     #[serde(default = "default_true")]
     pub conflict_detection: bool,
+    /// Lower bound of the conflict-detection similarity range. Bullets below
+    /// this similarity are unrelated; above `conflict_similarity_max` they are
+    /// duplicates rather than conflicts.
+    #[serde(default = "default_conflict_sim_min", alias = "conflict_min_similarity")]
+    pub conflict_similarity_min: f64,
+    /// Upper bound of the conflict-detection similarity range. NOTE: the
+    /// 0.8-0.9 band between this default (0.8) and `dedup_threshold` (0.9) is
+    /// neither conflict-checked nor deduped — this gap matches the Python side
+    /// (`conflict_max_similarity=0.8`, `similarity_threshold=0.9`) by design.
+    #[serde(default = "default_conflict_sim_max", alias = "conflict_max_similarity")]
+    pub conflict_similarity_max: f64,
 }
 
 impl Default for CuratorConfig {
@@ -423,30 +528,64 @@ impl Default for CuratorConfig {
         Self {
             dedup_threshold: default_dedup_threshold(),
             conflict_detection: default_true(),
+            conflict_similarity_min: default_conflict_sim_min(),
+            conflict_similarity_max: default_conflict_sim_max(),
         }
     }
 }
 
 /// Decay / memory-evolution configuration.
+///
+/// These are the Ebbinghaus-model parameters consumed by the decay engine
+/// (`memorus-ace` `decay::DecayConfig`). The field set here MUST mirror that
+/// struct so the README-documented `[ace.decay]` keys deserialize correctly;
+/// the only extra field is `sweep_interval_secs`, a daemon-scheduling concern
+/// that lives at the config layer rather than in the engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DecayConfig {
-    #[serde(default = "default_decay_rate")]
-    pub base_decay_rate: f64,
-    #[serde(default = "default_recall_boost")]
-    pub recall_boost: f64,
+    /// Number of days for the weight to halve.
+    ///
+    /// `half_life_days` is accepted as a load-only serde alias (Python-era key).
+    #[serde(default = "default_half_life", alias = "half_life_days")]
+    pub half_life: f64,
+    /// Weight multiplier per recall event.
+    #[serde(default = "default_boost_factor")]
+    pub boost_factor: f64,
+    /// Days after creation during which weight stays 1.0.
+    #[serde(default = "default_protection_days")]
+    pub protection_days: f64,
+    /// Recall count at or above which a bullet becomes permanent.
+    #[serde(default = "default_permanent_threshold")]
+    pub permanent_threshold: u32,
+    /// Weight below which a bullet is considered for archival.
     #[serde(default = "default_archive_threshold")]
     pub archive_threshold: f64,
+    /// Whether recall-boost is enabled.
+    #[serde(default = "default_recall_boost_enabled")]
+    pub recall_boost_enabled: bool,
+    /// Interval between background decay sweeps (daemon scheduling only).
     #[serde(default = "default_sweep_interval_secs")]
     pub sweep_interval_secs: u64,
+    /// Legacy Python-era scheduling key. Accepted under `deny_unknown_fields`
+    /// so a shared Python-era TOML containing `sweep_on_session_end` does not
+    /// hard-fail, but it is never consumed by the Rust scheduler (the Rust
+    /// daemon sweeps on `sweep_interval_secs`). `validate()` warns when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_on_session_end: Option<bool>,
 }
 
 impl Default for DecayConfig {
     fn default() -> Self {
         Self {
-            base_decay_rate: default_decay_rate(),
-            recall_boost: default_recall_boost(),
+            half_life: default_half_life(),
+            boost_factor: default_boost_factor(),
+            protection_days: default_protection_days(),
+            permanent_threshold: default_permanent_threshold(),
             archive_threshold: default_archive_threshold(),
+            recall_boost_enabled: default_recall_boost_enabled(),
             sweep_interval_secs: default_sweep_interval_secs(),
+            sweep_on_session_end: None,
         }
     }
 }
@@ -532,6 +671,18 @@ impl Default for ConsolidateConfig {
 }
 
 /// Retrieval scoring weights and budget.
+///
+/// CROSS-LANGUAGE NOTE (parity): this 4-way weight model
+/// (`semantic` + `recency` + `frequency` + `decay`, each defaulting to 0.25 and
+/// validated to sum to 1.0) is INTENTIONALLY different from the Python
+/// `RetrievalConfig` (`memorus/core/config.py`), which exposes a 2-way
+/// `keyword_weight` (0.6) + `semantic_weight` (0.4) split. The two configs drive
+/// different retrieval architectures: the Rust `MemoryCrudEngine` scores via a
+/// native vector-store search (semantic/recency/frequency/decay), while the
+/// Python `GeneratorEngine` uses a keyword/semantic `ScoreMerger` pipeline.
+/// These are NOT the same abstraction and must NOT be mechanically aligned. The
+/// behavior-parity gate asserts each side's weights sum to 1.0 independently
+/// rather than asserting equality on weight names.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetrievalConfig {
     #[serde(default = "default_weight")]
@@ -544,6 +695,10 @@ pub struct RetrievalConfig {
     pub decay_weight: f64,
     #[serde(default = "default_token_budget")]
     pub token_budget: usize,
+    /// Boost multiplier applied to bullets whose scope matches the search
+    /// scope. Bridged into the ace generator's `ScopeConfig.scope_boost`.
+    #[serde(default = "default_scope_boost")]
+    pub scope_boost: f64,
     /// Generator graph-aware expansion (STORY-R096).
     #[serde(default)]
     pub graph_expansion: GraphExpansionConfig,
@@ -557,6 +712,7 @@ impl Default for RetrievalConfig {
             frequency_weight: default_weight(),
             decay_weight: default_weight(),
             token_budget: default_token_budget(),
+            scope_boost: default_scope_boost(),
             graph_expansion: GraphExpansionConfig::default(),
         }
     }
@@ -801,7 +957,8 @@ impl Default for VerificationConfig {
 pub struct PrivacyConfig {
     #[serde(default)]
     pub pii_detection: bool,
-    #[serde(default)]
+    /// `custom_patterns` is accepted as a load-only serde alias (Python-era key).
+    #[serde(default, alias = "custom_patterns")]
     pub redaction_patterns: Vec<String>,
 }
 
@@ -865,9 +1022,18 @@ mod tests {
         assert_eq!(cfg.ace.reflector.max_content_length, 500);
         assert!((cfg.ace.curator.dedup_threshold - 0.9).abs() < f64::EPSILON);
         assert!(cfg.ace.curator.conflict_detection);
-        assert!((cfg.ace.decay.base_decay_rate - 0.01).abs() < f64::EPSILON);
-        assert!((cfg.ace.decay.recall_boost - 0.1).abs() < f64::EPSILON);
-        assert!((cfg.ace.decay.archive_threshold - 0.1).abs() < f64::EPSILON);
+        assert!((cfg.ace.curator.conflict_similarity_min - 0.5).abs() < f64::EPSILON);
+        assert!((cfg.ace.curator.conflict_similarity_max - 0.8).abs() < f64::EPSILON);
+        assert!((cfg.ace.reflector.min_score - 30.0).abs() < f64::EPSILON);
+        assert_eq!(cfg.ace.reflector.max_code_lines, 3);
+        assert!(cfg.ace.decay.sweep_on_session_end.is_none());
+        assert!((cfg.ace.retrieval.scope_boost - 1.5).abs() < f64::EPSILON);
+        assert!((cfg.ace.decay.half_life - 30.0).abs() < f64::EPSILON);
+        assert!((cfg.ace.decay.boost_factor - 0.1).abs() < f64::EPSILON);
+        assert!((cfg.ace.decay.protection_days - 7.0).abs() < f64::EPSILON);
+        assert_eq!(cfg.ace.decay.permanent_threshold, 15);
+        assert!((cfg.ace.decay.archive_threshold - 0.02).abs() < f64::EPSILON);
+        assert!(cfg.ace.decay.recall_boost_enabled);
         assert_eq!(cfg.ace.decay.sweep_interval_secs, 3600);
         assert!((cfg.ace.retrieval.semantic_weight - 0.25).abs() < f64::EPSILON);
         assert!((cfg.ace.retrieval.recency_weight - 0.25).abs() < f64::EPSILON);
@@ -1101,6 +1267,94 @@ decay_weight = 0.25
         assert_eq!(from_json.memory.vector_store.provider, "sqlite");
         assert_eq!(from_json.daemon.timeout_secs, 30);
         assert!(from_json.daemon.enabled);
+    }
+
+    #[test]
+    fn test_python_era_alias_loading() {
+        // A Python-era TOML using the old flat key names must deserialize via
+        // the serde aliases into the canonical Rust fields.
+        let toml_content = r#"
+[ace.curator]
+similarity_threshold = 0.92
+conflict_min_similarity = 0.4
+conflict_max_similarity = 0.85
+
+[ace.decay]
+half_life_days = 45
+protection_days = 7
+sweep_on_session_end = true
+
+[ace.retrieval]
+semantic_weight = 0.25
+recency_weight = 0.25
+frequency_weight = 0.25
+decay_weight = 0.25
+
+[privacy]
+custom_patterns = ["x"]
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("python_era.toml");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(toml_content.as_bytes()).unwrap();
+
+        let cfg = MemorusConfig::from_file(&path).expect("alias load");
+        assert!((cfg.ace.curator.dedup_threshold - 0.92).abs() < f64::EPSILON);
+        assert!((cfg.ace.curator.conflict_similarity_min - 0.4).abs() < f64::EPSILON);
+        assert!((cfg.ace.curator.conflict_similarity_max - 0.85).abs() < f64::EPSILON);
+        assert!((cfg.ace.decay.half_life - 45.0).abs() < f64::EPSILON);
+        // protection_days is f64; an integer TOML literal must round-trip.
+        assert!((cfg.ace.decay.protection_days - 7.0).abs() < f64::EPSILON);
+        assert_eq!(cfg.ace.decay.sweep_on_session_end, Some(true));
+        assert_eq!(cfg.privacy.redaction_patterns, vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn test_alias_not_serialized() {
+        // Serialization always emits the canonical names, never the aliases.
+        let cfg = MemorusConfig::default();
+        let toml_str = toml::to_string(&cfg).unwrap();
+        assert!(toml_str.contains("dedup_threshold"), "got: {toml_str}");
+        assert!(toml_str.contains("half_life"), "got: {toml_str}");
+        assert!(!toml_str.contains("similarity_threshold"), "got: {toml_str}");
+        assert!(!toml_str.contains("half_life_days"), "got: {toml_str}");
+        assert!(!toml_str.contains("custom_patterns"), "got: {toml_str}");
+        // sweep_on_session_end is None by default and skipped on serialize.
+        assert!(!toml_str.contains("sweep_on_session_end"), "got: {toml_str}");
+    }
+
+    #[test]
+    fn test_llm_block_without_model_field_loads() {
+        // Backward-compat: a Python-era / mem0-style [memory.llm] block carrying
+        // a provider but no `model` must deserialize (the field defaults to "").
+        let toml_content = r#"
+[memory.llm]
+provider = "openai"
+
+[ace.retrieval]
+semantic_weight = 0.25
+recency_weight = 0.25
+frequency_weight = 0.25
+decay_weight = 0.25
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("llm_no_model.toml");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(toml_content.as_bytes()).unwrap();
+
+        let cfg = MemorusConfig::from_file(&path).expect("llm block without model must load");
+        let llm = cfg.memory.llm.expect("llm section present");
+        assert_eq!(llm.provider, "openai");
+        assert_eq!(llm.model, "");
+    }
+
+    #[test]
+    fn test_protection_days_accepts_integer_literal() {
+        // protection_days is f64; serde must accept a bare integer literal in
+        // both TOML and JSON (Python-era exports write `7`, not `7.0`).
+        let json = r#"{"ace":{"decay":{"protection_days":7}}}"#;
+        let cfg: MemorusConfig = serde_json::from_str(json).unwrap();
+        assert!((cfg.ace.decay.protection_days - 7.0).abs() < f64::EPSILON);
     }
 
     // -- VerificationConfig (STORY-R099) ------------------------------------

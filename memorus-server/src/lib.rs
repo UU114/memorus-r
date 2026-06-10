@@ -6,4 +6,5 @@
 pub mod daemon;
 pub mod daemon_client;
 pub mod mcp;
+pub mod memory_factory;
 pub mod rest;

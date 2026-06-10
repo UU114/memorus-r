@@ -26,6 +26,7 @@ async fn test_app() -> axum::Router {
         memory: Arc::new(Some(memory)),
         start_time: std::time::Instant::now(),
         api_key: None,
+        cors_origins: None,
     };
     create_router(state)
 }
@@ -37,6 +38,7 @@ async fn test_app_with_auth(key: &str) -> axum::Router {
         memory: Arc::new(Some(memory)),
         start_time: std::time::Instant::now(),
         api_key: Some(key.to_string()),
+        cors_origins: None,
     };
     create_router(state)
 }

@@ -24,3 +24,5 @@ coverage/
 
 # Local Claude Code settings
 .claude/
+__pycache__/
+.ace/

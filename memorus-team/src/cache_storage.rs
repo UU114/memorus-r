@@ -16,7 +16,7 @@ use tracing::debug;
 use memorus_core::error::MemoryError;
 
 use crate::config::TeamConfig;
-use crate::storage_backend::{StorageBackend, TeamSearchResult};
+use crate::storage_backend::{MandatorySource, StorageBackend, TeamSearchResult};
 use crate::sync_client::SyncResponse;
 use crate::tombstone::{Tombstone, TOMBSTONE_TTL_DAYS};
 use crate::types::TeamBullet;
@@ -117,10 +117,16 @@ impl BulletCache {
 
                 if matched > 0 {
                     let score = matched as f64 / query_words.len() as f64;
-                    Some(TeamSearchResult {
-                        bullet: tb.base.clone(),
+                    // Carry the TYPED enforcement and the provenance stamped at
+                    // insert time (Synced/Verified for sync, LocalAuthored for
+                    // locally-created). The merge gate trusts this, never the
+                    // freeform metadata map.
+                    Some(TeamSearchResult::with_provenance(
+                        tb.base.clone(),
                         score,
-                    })
+                        tb.enforcement.clone(),
+                        tb.provenance,
+                    ))
                 } else {
                     None
                 }
@@ -147,11 +153,16 @@ impl BulletCache {
         self.entries.values().collect()
     }
 
-    /// Replace all cache contents with new bullets (for full sync recovery).
+    /// Replace all cache contents with new bullets (for full sync recovery /
+    /// persistence load). Re-stamps `Synced` provenance: cache content is
+    /// server-/disk-sourced and must not be trusted for Mandatory enforcement
+    /// without per-bullet verification — defense-in-depth so a disk-cache loader
+    /// can never preserve a forged `LocalAuthored` stamp into the trust gate.
     fn replace_all(&mut self, bullets: Vec<TeamBullet>) {
         self.entries.clear();
         self.access_order.clear();
-        for bullet in bullets {
+        for mut bullet in bullets {
+            bullet.provenance = MandatorySource::Synced;
             self.insert(bullet);
         }
     }
@@ -190,7 +201,14 @@ impl TeamCacheStorage {
         let tombstone_count = response.tombstones.len();
 
         // Apply updates (server wins: insert overwrites any existing entry).
-        for bullet in response.updated {
+        for mut bullet in response.updated {
+            // TRUST BOUNDARY: a synced bullet's provenance is NEVER taken from
+            // the wire — an attacker could otherwise claim `LocalAuthored` to
+            // launder a forged Mandatory bullet through the cache. Stamp
+            // `Synced`; the merge gate honors a Synced Mandatory bullet only once
+            // a per-bullet HMAC upgrades it to `Verified` (transport milestone).
+            // In no-key mode it stays demoted to advisory — fail-closed.
+            bullet.provenance = MandatorySource::Synced;
             cache.insert(bullet);
         }
         // Apply deletions from the `deleted` field (backward compat).

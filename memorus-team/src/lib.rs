@@ -10,6 +10,7 @@
 
 pub mod cache_storage;
 pub mod config;
+pub mod crypto;
 pub mod export;
 pub mod git_fallback;
 pub mod governance;

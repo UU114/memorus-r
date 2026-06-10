@@ -69,8 +69,24 @@ impl RecallBooster {
         decay_weight: f64,
         created_at: DateTime<Utc>,
     ) -> BoostDetail {
+        self.boost_one_at(Utc::now(), id, recall_count, decay_weight, created_at)
+    }
+
+    /// Calculate the boost for a single bullet at a caller-supplied instant.
+    ///
+    /// Internal helper that lets batch callers snapshot the clock once and
+    /// reuse it across all bullets, avoiding per-bullet `Utc::now()` reads and
+    /// the resulting time skew within a batch.
+    fn boost_one_at(
+        &self,
+        now: DateTime<Utc>,
+        id: Uuid,
+        recall_count: u32,
+        decay_weight: f64,
+        created_at: DateTime<Utc>,
+    ) -> BoostDetail {
         let new_recall_count = recall_count + 1;
-        let new_weight = calculate_decay_weight(created_at, Utc::now(), new_recall_count, &self.config);
+        let new_weight = calculate_decay_weight(created_at, now, new_recall_count, &self.config);
 
         BoostDetail {
             id,
@@ -93,9 +109,12 @@ impl RecallBooster {
             return BoostResult::default();
         }
 
+        // Snapshot the clock once so every bullet in the batch is scored
+        // against the same instant (single syscall, no intra-batch skew).
+        let now = Utc::now();
         let mut details = Vec::with_capacity(bullets.len());
         for &(id, recall_count, decay_weight, created_at) in bullets {
-            details.push(self.boost_one(id, recall_count, decay_weight, created_at));
+            details.push(self.boost_one_at(now, id, recall_count, decay_weight, created_at));
         }
 
         BoostResult {

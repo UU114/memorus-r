@@ -1,4 +1,4 @@
-//! Privacy sanitization engine with 12 built-in PII layers and support for
+//! Privacy sanitization engine with 13 built-in PII layers and support for
 //! custom patterns.
 //!
 //! [`PrivacyEngine`] is designed to be reusable across any module that needs
@@ -13,7 +13,7 @@ use crate::privacy::patterns::builtin_layers;
 
 /// Privacy sanitization engine.
 ///
-/// Applies 12 built-in PII detection layers plus any user-supplied custom
+/// Applies 13 built-in PII detection layers plus any user-supplied custom
 /// patterns. Built-in layers cannot be disabled or removed.
 pub struct PrivacyEngine {
     custom_patterns: Vec<CompiledCustomPattern>,
@@ -26,7 +26,7 @@ impl Default for PrivacyEngine {
 }
 
 impl PrivacyEngine {
-    /// Create a new engine with only the 12 built-in PII layers.
+    /// Create a new engine with only the 13 built-in PII layers.
     pub fn new() -> Self {
         Self {
             custom_patterns: Vec::new(),
@@ -65,7 +65,7 @@ impl PrivacyEngine {
         let mut current = text.to_string();
         let mut all_filtered: Vec<FilteredItem> = Vec::new();
 
-        // Phase 1: built-in 12 layers
+        // Phase 1: built-in 13 layers
         for (re, layer) in builtin_layers() {
             let (replaced, items) =
                 apply_layer(&current, re, layer.name, layer.replacement);
@@ -158,11 +158,61 @@ mod tests {
     }
 
     #[test]
+    fn test_api_key_openai_proj_and_underscore() {
+        // Widened to match the modern `sk-proj-` prefix and `_`/`-` in the body
+        // (was `[a-zA-Z0-9]`, which missed these). Mirrors Python `openai_key`.
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("key=sk-proj-abc_def-ghi123jkl456mno789pqr");
+        assert!(r.clean.contains("[REDACTED:API_KEY]"));
+        assert!(!r.clean.contains("sk-proj-"), "openai token leaked: {}", r.clean);
+    }
+
+    #[test]
     fn test_api_key_github() {
         let engine = PrivacyEngine::new();
         let r = engine.sanitize("token: ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij");
         assert!(r.clean.contains("[REDACTED:API_KEY]"));
         assert_eq!(r.filtered[0].layer, "api_key");
+    }
+
+    #[test]
+    fn test_api_key_github_oauth() {
+        // gho_ OAuth app token (previously missed; only ghp_ was covered).
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("auth: gho_ABCDEFGHIJKLMNOPQRSTUVWX");
+        assert!(r.clean.contains("[REDACTED:API_KEY]"));
+        assert!(!r.clean.contains("gho_"), "github oauth token leaked: {}", r.clean);
+    }
+
+    #[test]
+    fn test_api_key_github_app_install() {
+        // ghs_ GitHub App installation token (previously missed).
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("ghs_ABCDEFGHIJKLMNOPQRSTUVWX");
+        assert!(r.clean.contains("[REDACTED:API_KEY]"));
+        assert!(!r.clean.contains("ghs_"), "github app token leaked: {}", r.clean);
+    }
+
+    #[test]
+    fn test_api_key_github_refresh() {
+        // ghr_ refresh token (previously missed).
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("ghr_ABCDEFGHIJKLMNOPQRSTUVWX");
+        assert!(r.clean.contains("[REDACTED:API_KEY]"));
+        assert!(!r.clean.contains("ghr_"), "github refresh token leaked: {}", r.clean);
+    }
+
+    #[test]
+    fn test_api_key_github_fine_grained_pat() {
+        // github_pat_ fine-grained PAT (previously missed).
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("github_pat_ABCDEFGHIJKLMNOPQRSTUVWX1234");
+        assert!(r.clean.contains("[REDACTED:API_KEY]"));
+        assert!(
+            !r.clean.contains("github_pat_"),
+            "github fine-grained PAT leaked: {}",
+            r.clean
+        );
     }
 
     #[test]
@@ -218,6 +268,26 @@ mod tests {
         let engine = PrivacyEngine::new();
         let r = engine.sanitize("eyJ0123456789.eyJ0123456789.sig0123456789");
         assert!(r.clean.contains("[REDACTED:JWT]"));
+    }
+
+    // -- Layer 3b: Generic API-key parameters --------------------------------
+
+    #[test]
+    fn test_api_key_param_apikey() {
+        // `apikey=` is NOT caught by the oauth_token layer (no bearer/oauth/token
+        // keyword); the dedicated api_key_param layer redacts it. Mirrors Python.
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("apikey=xyz789_secret_value");
+        assert!(r.clean.contains("[REDACTED:API_KEY_PARAM]"));
+        assert!(!r.clean.contains("xyz789_secret_value"), "api key value leaked: {}", r.clean);
+    }
+
+    #[test]
+    fn test_api_key_param_dashed() {
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("api-key: my-secret-value-123");
+        assert!(r.clean.contains("[REDACTED:API_KEY_PARAM]"));
+        assert!(!r.clean.contains("my-secret-value-123"), "api key value leaked: {}", r.clean);
     }
 
     // -- Layer 4: AWS Credentials --------------------------------------------
@@ -306,22 +376,55 @@ mod tests {
     #[test]
     fn test_private_key_rsa() {
         let engine = PrivacyEngine::new();
-        let r = engine.sanitize("-----BEGIN RSA PRIVATE KEY-----\nMIIEow...");
+        let r = engine.sanitize(
+            "-----BEGIN RSA PRIVATE KEY-----\n\
+             MIIEowIBAAKCAQEAabc123secretbodymaterial\n\
+             -----END RSA PRIVATE KEY-----",
+        );
         assert!(r.clean.contains("[REDACTED:PRIVATE_KEY]"));
+        // The base64 key body must be removed, not just the header.
+        assert!(
+            !r.clean.contains("MIIEow"),
+            "key body leaked: {}",
+            r.clean
+        );
+        assert!(!r.clean.contains("secretbodymaterial"), "key body leaked: {}", r.clean);
     }
 
     #[test]
     fn test_private_key_generic() {
         let engine = PrivacyEngine::new();
-        let r = engine.sanitize("-----BEGIN PRIVATE KEY-----\ndata...");
+        let r = engine.sanitize(
+            "-----BEGIN PRIVATE KEY-----\n\
+             MIIBVwIBADANBgkqhkiG9w0BsecretdataXYZ\n\
+             -----END PRIVATE KEY-----",
+        );
         assert!(r.clean.contains("[REDACTED:PRIVATE_KEY]"));
+        assert!(!r.clean.contains("secretdataXYZ"), "key body leaked: {}", r.clean);
     }
 
     #[test]
     fn test_private_key_ec() {
         let engine = PrivacyEngine::new();
-        let r = engine.sanitize("-----BEGIN EC PRIVATE KEY-----");
+        let r = engine.sanitize(
+            "-----BEGIN EC PRIVATE KEY-----\n\
+             MHcCAQEEIecprivatekeybytes\n\
+             -----END EC PRIVATE KEY-----",
+        );
         assert!(r.clean.contains("[REDACTED:PRIVATE_KEY]"));
+        assert!(!r.clean.contains("ecprivatekeybytes"), "key body leaked: {}", r.clean);
+    }
+
+    #[test]
+    fn test_private_key_openssh_body_redacted() {
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize(
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n\
+             b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQopenSSHsecret\n\
+             -----END OPENSSH PRIVATE KEY-----",
+        );
+        assert!(r.clean.contains("[REDACTED:PRIVATE_KEY]"));
+        assert!(!r.clean.contains("openSSHsecret"), "key body leaked: {}", r.clean);
     }
 
     // -- Layer 10: DB Connection ---------------------------------------------
@@ -345,6 +448,24 @@ mod tests {
         let engine = PrivacyEngine::new();
         let r = engine.sanitize("mongodb://admin:secret@cluster.example.com/mydb");
         assert!(r.clean.contains("[REDACTED:DB_CONNECTION]"));
+    }
+
+    #[test]
+    fn test_db_connection_postgresql_long_form() {
+        // `postgresql://` (the `ql` long form) was previously missed. Mirrors Python.
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("url: postgresql://user:pass@host:5432/db");
+        assert!(r.clean.contains("[REDACTED:DB_CONNECTION]"));
+        assert!(!r.clean.contains("user:pass"), "db creds leaked: {}", r.clean);
+    }
+
+    #[test]
+    fn test_db_connection_amqp() {
+        // `amqp://` (RabbitMQ) was previously missed. Mirrors Python.
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize("broker: amqp://guest:guest@rabbit.host/vhost");
+        assert!(r.clean.contains("[REDACTED:DB_CONNECTION]"));
+        assert!(!r.clean.contains("guest:guest"), "amqp creds leaked: {}", r.clean);
     }
 
     // -- Layer 11: Secrets ---------------------------------------------------
@@ -379,6 +500,15 @@ mod tests {
         let r = engine.sanitize(r"file at C:\Users\JohnDoe");
         assert!(r.clean.contains("[USER_PATH]"));
         assert!(!r.clean.contains("JohnDoe"));
+    }
+
+    #[test]
+    fn test_file_path_windows_other_drive() {
+        // Any drive letter, not just C:, is redacted (was `C:\Users\`). Mirrors Python.
+        let engine = PrivacyEngine::new();
+        let r = engine.sanitize(r"file at D:\Users\JaneDoe\config");
+        assert!(r.clean.contains("[USER_PATH]"));
+        assert!(!r.clean.contains("JaneDoe"), "username leaked: {}", r.clean);
     }
 
     #[test]

@@ -10,11 +10,12 @@ pub mod models;
 
 use std::sync::Arc;
 
+use axum::http::HeaderValue;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::Router;
 use memorus_core::memory::AsyncMemory;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 // ---------------------------------------------------------------------------
@@ -31,6 +32,9 @@ pub struct AppState {
     pub memory: Arc<Option<AsyncMemory>>,
     pub start_time: std::time::Instant,
     pub api_key: Option<String>,
+    /// Allowed CORS origins. `None` → permissive (any origin); `Some(list)` →
+    /// restrict to exactly those origins.
+    pub cors_origins: Option<Vec<String>>,
 }
 
 impl AppState {
@@ -65,6 +69,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/status", get(handlers::get_status))
         .route("/reset", post(handlers::reset));
 
+    let cors = build_cors_layer(state.cors_origins.as_deref());
+
     Router::new()
         .nest("/api/v1", api)
         .route("/health", get(handlers::health))
@@ -72,9 +78,44 @@ pub fn create_router(state: AppState) -> Router {
             state.clone(),
             auth::auth_middleware,
         ))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Build the CORS layer from the configured allow-list.
+///
+/// `None` yields a permissive layer (any origin). `Some(origins)` restricts
+/// CORS to exactly those origins; entries that fail to parse as a valid
+/// HTTP header value are skipped (with a warning). If every supplied origin is
+/// invalid, the layer falls back to permissive so the server stays usable
+/// while surfacing the misconfiguration via logs.
+fn build_cors_layer(origins: Option<&[String]>) -> CorsLayer {
+    match origins {
+        None => CorsLayer::permissive(),
+        Some(list) => {
+            let parsed: Vec<HeaderValue> = list
+                .iter()
+                .filter_map(|o| match HeaderValue::from_str(o) {
+                    Ok(hv) => Some(hv),
+                    Err(e) => {
+                        tracing::warn!("Ignoring invalid CORS origin {o:?}: {e}");
+                        None
+                    }
+                })
+                .collect();
+
+            if parsed.is_empty() {
+                tracing::warn!(
+                    "No valid CORS origins parsed from allow-list; falling back to permissive"
+                );
+                CorsLayer::permissive()
+            } else {
+                tracing::info!("CORS restricted to {} configured origin(s)", parsed.len());
+                CorsLayer::new().allow_origin(AllowOrigin::list(parsed))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -86,6 +127,8 @@ pub struct RestServerConfig {
     pub bind_addr: String,
     pub port: u16,
     pub api_key: Option<String>,
+    /// Allowed CORS origins. `None` → permissive; `Some(list)` → restricted.
+    pub cors_origins: Option<Vec<String>>,
 }
 
 /// Start the REST API server with graceful shutdown support.
@@ -97,6 +140,7 @@ pub async fn serve(
         memory: Arc::new(Some(memory)),
         start_time: std::time::Instant::now(),
         api_key: config.api_key,
+        cors_origins: config.cors_origins,
     };
 
     let app = create_router(state);
@@ -159,6 +203,7 @@ mod tests {
             memory: Arc::new(Some(memory)),
             start_time: std::time::Instant::now(),
             api_key: None, // no-auth mode for tests
+            cors_origins: None,
         };
         create_router(state)
     }
@@ -414,6 +459,29 @@ mod tests {
             .unwrap();
         let get_resp2 = app.oneshot(get_req2).await.unwrap();
         assert_eq!(get_resp2.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn test_build_cors_layer_none_permissive() {
+        // None must yield a layer (permissive); we only assert it constructs.
+        let _ = build_cors_layer(None);
+    }
+
+    #[test]
+    fn test_build_cors_layer_restricted_origins() {
+        // Valid origins build a restricted layer without panicking.
+        let origins = vec![
+            "https://app.example.com".to_string(),
+            "http://localhost:3000".to_string(),
+        ];
+        let _ = build_cors_layer(Some(&origins));
+    }
+
+    #[test]
+    fn test_build_cors_layer_all_invalid_falls_back() {
+        // An all-invalid list must not panic and must still produce a layer.
+        let origins = vec!["not a valid header\n".to_string()];
+        let _ = build_cors_layer(Some(&origins));
     }
 
     #[tokio::test]

@@ -4,6 +4,14 @@ use chrono::{DateTime, Utc};
 use memorus_core::models::bullet::{BulletMetadata, VerifiedStatus};
 use serde::{Deserialize, Serialize};
 
+use crate::storage_backend::MandatorySource;
+
+/// Fail-closed serde default for `TeamBullet::provenance`: a wire/legacy bullet
+/// missing the field is treated as `Synced` (untrusted), never `LocalAuthored`.
+fn default_wire_provenance() -> MandatorySource {
+    MandatorySource::Synced
+}
+
 // --- Enums ---
 
 /// Enforcement level for a team bullet.
@@ -59,6 +67,18 @@ pub struct TeamBullet {
     #[serde(default)]
     pub context_summary: Option<String>,
 
+    /// Trust provenance set by the producing path. Locally-created bullets get
+    /// `LocalAuthored` via [`TeamBullet::from_bullet`]; `apply_sync` stamps
+    /// `Synced`/`Verified`.
+    ///
+    /// On the WIRE the default is fail-closed (`Synced`, via
+    /// [`default_wire_provenance`]): a bullet that arrives without an explicit
+    /// provenance (legacy JSON, or an attacker omitting the field) is treated as
+    /// untrusted, so `apply_sync`'s overwrite is defense-in-depth rather than the
+    /// sole guard against laundering an unverified Mandatory bullet.
+    #[serde(default = "default_wire_provenance")]
+    pub provenance: MandatorySource,
+
     // STORY-R104: display-only mirror of the most recent local verification
     // result. Governance never reads these fields. Both default to None;
     // when None the team CLI renders them as "-".
@@ -93,6 +113,7 @@ impl TeamBullet {
             governance_tier,
             origin_id: None,
             context_summary: None,
+            provenance: MandatorySource::LocalAuthored,
             last_verified_status,
             last_verified_at,
         }

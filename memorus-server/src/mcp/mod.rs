@@ -44,7 +44,10 @@ impl McpServer {
             MemorusConfig::default()
         };
 
-        let memory = AsyncMemory::new(config).await?;
+        // Honour config.memory.vector_store so a persistent backend (e.g.
+        // sqlite with a path) is used in deployment; falls back to the
+        // transient mock store when the config selects an in-memory one.
+        let memory = crate::memory_factory::build_memory_from_config(config).await?;
 
         Ok(Self {
             memory: Arc::new(memory),

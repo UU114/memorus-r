@@ -231,6 +231,10 @@ pub struct BulletMetadata {
     pub hash: String,
     pub section: Section,
     pub knowledge_type: KnowledgeType,
+    /// Instructivity score in the documented 0-100 domain. Stored canonically
+    /// as `u8`, but a lenient deserializer accepts Python-era float payloads
+    /// (e.g. `50.0`) and out-of-range floats (rounded + clamped to 0..=100).
+    #[serde(default, deserialize_with = "de_instructivity_u8")]
     pub instructivity_score: u8,
     pub recall_count: u32,
     pub last_recall: Option<DateTime<Utc>>,
@@ -320,6 +324,26 @@ impl Default for BulletMetadata {
     }
 }
 
+/// Lenient deserializer for `instructivity_score`.
+///
+/// Accepts either an integer or a float (Python-era payloads export the score
+/// as `f64`, e.g. `50.0`). Float values are rounded half-up and clamped to the
+/// documented 0..=100 score domain. NaN is rejected.
+fn de_instructivity_u8<'de, D>(deserializer: D) -> std::result::Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    // Deserialize permissively as f64 — serde accepts integer literals as f64.
+    let raw = f64::deserialize(deserializer)?;
+    if raw.is_nan() {
+        return Err(D::Error::custom("instructivity_score must not be NaN"));
+    }
+    let rounded = raw.round();
+    let clamped = rounded.clamp(0.0, 100.0);
+    Ok(clamped as u8)
+}
+
 impl BulletMetadata {
     /// Compute MD5 hash of content string.
     pub fn compute_hash(content: &str) -> String {
@@ -374,6 +398,55 @@ mod tests {
         assert!(bullet.agent_id.is_none());
         assert!(bullet.run_id.is_none());
         assert!(bullet.embedding.is_none());
+    }
+
+    /// Build a JSON object for a default bullet with `instructivity_score`
+    /// overridden to the given raw JSON token, for lenient-deserialize tests.
+    fn bullet_json_with_score(score_token: &str) -> String {
+        let bullet = BulletMetadata::new("score test".to_string());
+        let mut value = serde_json::to_value(&bullet).expect("to_value");
+        let obj = value.as_object_mut().unwrap();
+        obj.insert(
+            "instructivity_score".to_string(),
+            serde_json::from_str(score_token).expect("score token"),
+        );
+        serde_json::to_string(&value).expect("to_string")
+    }
+
+    #[test]
+    fn test_instructivity_score_accepts_integer() {
+        let json = bullet_json_with_score("42");
+        let b: BulletMetadata = serde_json::from_str(&json).expect("int");
+        assert_eq!(b.instructivity_score, 42);
+    }
+
+    #[test]
+    fn test_instructivity_score_accepts_python_float() {
+        // Python-era export writes the score as a float (e.g. 50.0).
+        let json = bullet_json_with_score("50.0");
+        let b: BulletMetadata = serde_json::from_str(&json).expect("float");
+        assert_eq!(b.instructivity_score, 50);
+    }
+
+    #[test]
+    fn test_instructivity_score_clamps_above_100() {
+        let json = bullet_json_with_score("120.7");
+        let b: BulletMetadata = serde_json::from_str(&json).expect("clamp");
+        assert_eq!(b.instructivity_score, 100);
+    }
+
+    #[test]
+    fn test_instructivity_score_clamps_negative() {
+        let json = bullet_json_with_score("-5.0");
+        let b: BulletMetadata = serde_json::from_str(&json).expect("clamp neg");
+        assert_eq!(b.instructivity_score, 0);
+    }
+
+    #[test]
+    fn test_instructivity_score_rounds_half_up() {
+        let json = bullet_json_with_score("49.5");
+        let b: BulletMetadata = serde_json::from_str(&json).expect("round");
+        assert_eq!(b.instructivity_score, 50);
     }
 
     #[test]

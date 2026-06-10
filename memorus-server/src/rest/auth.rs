@@ -11,9 +11,21 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
+use subtle::ConstantTimeEq;
 
 use super::error::AppError;
 use super::AppState;
+
+/// Constant-time comparison of two API key candidates.
+///
+/// A length check is performed first (lengths are not secret), then the bytes
+/// are compared in constant time to avoid leaking the key via timing
+/// side-channels (CWE-208).
+fn keys_match(candidate: &str, expected: &str) -> bool {
+    let candidate = candidate.as_bytes();
+    let expected = expected.as_bytes();
+    candidate.len() == expected.len() && candidate.ct_eq(expected).into()
+}
 
 /// Axum middleware function for API Key authentication.
 pub async fn auth_middleware(
@@ -36,7 +48,7 @@ pub async fn auth_middleware(
     if let Some(auth) = request.headers().get("authorization") {
         if let Ok(val) = auth.to_str() {
             if let Some(token) = val.strip_prefix("Bearer ") {
-                if token == expected.as_str() {
+                if keys_match(token, expected.as_str()) {
                     return Ok(next.run(request).await);
                 }
             }
@@ -46,7 +58,7 @@ pub async fn auth_middleware(
     // Check X-API-Key: <key>
     if let Some(key_header) = request.headers().get("x-api-key") {
         if let Ok(val) = key_header.to_str() {
-            if val == expected.as_str() {
+            if keys_match(val, expected.as_str()) {
                 return Ok(next.run(request).await);
             }
         }
@@ -76,6 +88,7 @@ mod tests {
             memory: Arc::new(None),
             start_time: std::time::Instant::now(),
             api_key,
+            cors_origins: None,
         };
 
         Router::new()

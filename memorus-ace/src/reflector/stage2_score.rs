@@ -93,11 +93,13 @@ impl Stage2Scorer {
         event: &InteractionEvent,
     ) -> Vec<ScoredCandidate> {
         let combined = format!("{} {}", event.user_message, event.assistant_response);
+        // `combined` is identical for every pattern in the batch, so density is
+        // invariant — compute it once instead of per-pattern inside the loop.
+        let density = compute_density(&combined);
 
         patterns
             .into_iter()
             .filter_map(|p| {
-                let density = compute_density(&combined);
                 let mut raw =
                     p.base_score as f64 * (0.6 + 0.4 * density / 100.0) + self.distill_bonus;
                 // Apply purpose-driven adjustment BEFORE threshold filtering

@@ -128,6 +128,10 @@ pub enum LlmResponse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmConfig {
     pub provider: String,
+    /// Provider model id. Defaults to empty when absent so Python-era /
+    /// mem0-style `[memory.llm]` blocks carrying only `provider` still
+    /// deserialize (the deleted local `LlmConfig` had `model: Option<String>`).
+    #[serde(default)]
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,

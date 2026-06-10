@@ -5,6 +5,7 @@ use pyo3::prelude::*;
 mod async_memory;
 pub mod conversions;
 mod memory;
+mod team;
 
 /// Python module `memorus_r` — exposes Memory and AsyncMemory classes.
 #[pymodule]

@@ -25,3 +25,7 @@ tempfile = "3"
 [[test]]
 name = "e2e_pipeline"
 path = "tests/e2e_pipeline.rs"
+
+[[test]]
+name = "ace_wiring"
+path = "tests/ace_wiring.rs"

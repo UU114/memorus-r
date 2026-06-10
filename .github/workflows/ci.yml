@@ -54,6 +54,9 @@ jobs:
       - name: Build (default features)
         run: ${{ matrix.cross && 'cross' || 'cargo' }} build --target ${{ matrix.target }} --quiet
 
+      - name: Build examples
+        run: ${{ matrix.cross && 'cross' || 'cargo' }} build --examples --workspace --target ${{ matrix.target }} --quiet
+
       - name: Test
         if: "!matrix.cross"
         run: cargo test --workspace --target ${{ matrix.target }} --quiet

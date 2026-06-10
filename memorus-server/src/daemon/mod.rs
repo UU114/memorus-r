@@ -19,29 +19,126 @@ use memorus_ace::curator::executor::{
 use memorus_ace::curator::orchestrator::{IdleOrchestrator, LoadBulletsFn};
 use memorus_ace::curator::CuratorConfig;
 use memorus_core::config::ConsolidateConfig;
+use memorus_core::engine::MetadataPatchEntry;
+use memorus_core::memory::AsyncMemory;
 use memorus_core::models::BulletMetadata;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Notify, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
+
+/// Maximum time to wait for the next request line on an idle connection before
+/// the connection is dropped. Prevents a silent client from holding a handler
+/// task (and a connection permit) open forever.
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Maximum number of concurrently handled client connections. Bounds the
+/// number of spawned handler tasks so an adversary cannot exhaust task/memory
+/// resources by opening many connections at once.
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
 use self::error::{DaemonError, Result};
 use self::ipc::{IpcListener, read_line, write_line};
 use self::protocol::{RpcMethod, RpcRequest, RpcResponse};
 
-/// Placeholder backend used until the daemon gains a real storage layer.
+/// Real consolidate adapter backed by a live [`AsyncMemory`] engine.
 ///
-/// The executor calls `get_bullet` first on every path and skips on
-/// `None`, so a `NoopAdapter` makes the orchestrator a safe no-op for
-/// now. Replace this once the daemon hosts the real Memory service.
-pub struct NoopAdapter;
+/// The curator's [`MemoryAdapter`] is synchronous, but `AsyncMemory` is
+/// async, so each call bridges into the runtime. We only do this on a
+/// multi-threaded runtime (`block_in_place` + `block_on`); on a current-thread
+/// runtime — which the daemon never uses in production, only some unit tests —
+/// the bridge is skipped to avoid the "runtime within runtime" panic.
+///
+/// Durability scope (honest):
+/// * `get_bullet` reads the live corpus, so the executor processes REAL
+///   bullets (vs the old `NoopAdapter` that always returned `None`).
+/// * `mark_deleted` is durably applied via `AsyncMemory::persist_decay_sweep`,
+///   which resolves the bullet UUID to its storage record id and removes it —
+///   this covers merge-loser deletes, redundant soft-deletes, and
+///   auto-supersede deletes.
+/// * `update_metadata` (sources / supersedes / conflict markers) is durably
+///   applied via `AsyncMemory::persist_metadata_patch`, which resolves the
+///   bullet UUID to its storage record and rewrites only the patched payload
+///   keys in place — preserving knowledge-evolution provenance on the winner
+///   side of a merge / auto-supersede / conflict mark.
+pub struct AsyncMemoryAdapter {
+    memory: Arc<AsyncMemory>,
+    handle: tokio::runtime::Handle,
+}
 
-impl MemoryAdapter for NoopAdapter {
-    fn get_bullet(&self, _id: &uuid::Uuid) -> Option<BulletMetadata> {
-        None
+impl AsyncMemoryAdapter {
+    pub fn new(memory: Arc<AsyncMemory>) -> Self {
+        Self {
+            memory,
+            handle: tokio::runtime::Handle::current(),
+        }
     }
-    fn update_metadata(&self, _id: &uuid::Uuid, _patch: MetadataPatch) {}
-    fn mark_deleted(&self, _id: &uuid::Uuid, _when: chrono::DateTime<Utc>) {}
+
+    /// Run an async op to completion from a synchronous trait method without
+    /// panicking on a current-thread runtime. Returns `None` when bridging is
+    /// not possible (current-thread runtime).
+    fn block_bridge<F, T>(&self, fut: F) -> Option<T>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        use tokio::runtime::RuntimeFlavor;
+        if self.handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
+            warn!("AsyncMemoryAdapter: current-thread runtime, skipping durable op");
+            return None;
+        }
+        Some(tokio::task::block_in_place(|| self.handle.block_on(fut)))
+    }
+}
+
+impl MemoryAdapter for AsyncMemoryAdapter {
+    fn get_bullet(&self, id: &uuid::Uuid) -> Option<BulletMetadata> {
+        let target = *id;
+        let bullets = self
+            .block_bridge(self.memory.get_all(None, None, None, None))?
+            .unwrap_or_default();
+        bullets.into_iter().find(|b| b.id == target)
+    }
+
+    fn update_metadata(&self, id: &uuid::Uuid, patch: MetadataPatch) {
+        // Convert the executor's patch into the backend-neutral core entry and
+        // persist it durably. This preserves knowledge-evolution provenance
+        // (sources / supersede markers / conflict markers) that a delete alone
+        // would lose. `conflict_resolution` is carried as a pre-serialized JSON
+        // blob so memorus-core stays agnostic of the ace ConflictType.
+        let entry = MetadataPatchEntry {
+            sources: patch.sources,
+            supersedes: patch.supersedes,
+            superseded_by: patch.superseded_by,
+            conflict_with: patch.conflict_with,
+            conflict_resolution_json: patch.conflict_resolution.map(|r| {
+                serde_json::json!({
+                    "conflict_type": r.conflict_type.as_wire_str(),
+                    "reason": r.reason,
+                    "confidence": r.confidence,
+                    "resolved_at": r.resolved_at.to_rfc3339(),
+                })
+            }),
+            updated_at: patch.updated_at,
+        };
+        match self.block_bridge(self.memory.persist_metadata_patch(&[(*id, entry)])) {
+            Some(Ok(n)) => {
+                debug!("AsyncMemoryAdapter: update_metadata({id}) patched {n} record(s)");
+            }
+            Some(Err(e)) => error!("AsyncMemoryAdapter: update_metadata({id}) failed: {e}"),
+            None => {}
+        }
+    }
+
+    fn mark_deleted(&self, id: &uuid::Uuid, _when: chrono::DateTime<Utc>) {
+        // Durable delete by bullet UUID (resolved to record id internally).
+        match self.block_bridge(self.memory.persist_decay_sweep(&[], &[*id])) {
+            Some(Ok((_, archived))) => {
+                debug!("AsyncMemoryAdapter: mark_deleted({id}) removed {archived} record(s)");
+            }
+            Some(Err(e)) => error!("AsyncMemoryAdapter: mark_deleted({id}) failed: {e}"),
+            None => {}
+        }
+    }
 }
 
 /// Configuration for the daemon process.
@@ -55,8 +152,15 @@ pub struct DaemonConfig {
     pub socket_path: String,
     /// Consolidate / IdleOrchestrator config (STORY-R094).
     pub consolidate: ConsolidateConfig,
-    /// Curator config forwarded to the orchestrator's internal scan.
+    /// Curator config forwarded to the orchestrator's internal scan. Defaults
+    /// to the bridged ace default (dedup 0.9); populated from `[ace.curator]`
+    /// when `memorus_config_path` is set (see `resolve_daemon_config`).
     pub curator: CuratorConfig,
+    /// Optional path to a full `MemorusConfig` file (TOML or YAML). When set,
+    /// `DaemonServer::start` builds the shared memory engine from it so the
+    /// daemon's store can be persistent (e.g. sqlite-on-disk) and survive a
+    /// restart. `None` keeps the default in-memory engine (backward safe).
+    pub memorus_config_path: Option<PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -67,6 +171,7 @@ impl Default for DaemonConfig {
             socket_path: ipc::default_ipc_path(),
             consolidate: ConsolidateConfig::default(),
             curator: CuratorConfig::default(),
+            memorus_config_path: None,
         }
     }
 }
@@ -85,17 +190,52 @@ pub struct DaemonServer {
     last_activity: Arc<RwLock<Instant>>,
     shutdown_signal: Arc<Notify>,
     config: DaemonConfig,
-    orchestrator: Arc<IdleOrchestrator<NoopAdapter>>,
+    orchestrator: Arc<IdleOrchestrator<AsyncMemoryAdapter>>,
+    /// Shared memory engine the orchestrator consolidates over. Held so the
+    /// adapter and `load_bullets` operate on the same store.
+    memory: Arc<AsyncMemory>,
+    /// Bounds the number of concurrently handled connections.
+    conn_limit: Arc<Semaphore>,
 }
 
 impl DaemonServer {
-    /// Create a new daemon server with the given configuration.
+    /// Create a new daemon server with the given configuration, backed by a
+    /// default in-memory engine. Used by tests; `start` builds the engine from
+    /// the full `MemorusConfig` so deployments get a persistent store.
     pub fn new(config: DaemonConfig) -> Self {
-        let load_bullets: LoadBulletsFn = Box::new(|| Vec::<BulletMetadata>::new());
+        let memory = Arc::new(
+            futures_block_on_default_memory(),
+        );
+        Self::with_memory(config, memory)
+    }
+
+    /// Create a daemon server over an explicit shared memory engine. The
+    /// orchestrator's adapter and `load_bullets` both read from it so
+    /// consolidate processes — and durably deletes — real bullets.
+    pub fn with_memory(config: DaemonConfig, memory: Arc<AsyncMemory>) -> Self {
+        let adapter = Arc::new(AsyncMemoryAdapter::new(memory.clone()));
+
+        // load_bullets snapshots the live corpus each pass. Bridges async ->
+        // sync via the current runtime handle; degrades to an empty corpus on
+        // a current-thread runtime (tests) to avoid a runtime-within-runtime
+        // panic.
+        let mem_for_load = memory.clone();
+        let load_bullets: LoadBulletsFn = Box::new(move || {
+            let handle = tokio::runtime::Handle::current();
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
+                return Vec::<BulletMetadata>::new();
+            }
+            let mem = mem_for_load.clone();
+            tokio::task::block_in_place(|| {
+                handle.block_on(mem.get_all(None, None, None, None))
+            })
+            .unwrap_or_default()
+        });
+
         let orchestrator = Arc::new(IdleOrchestrator::new(
             config.consolidate.clone(),
             config.curator.clone(),
-            Arc::new(NoopAdapter),
+            adapter,
             load_bullets,
         ));
         Self {
@@ -105,7 +245,39 @@ impl DaemonServer {
             shutdown_signal: Arc::new(Notify::new()),
             config,
             orchestrator,
+            memory,
+            conn_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
         }
+    }
+
+    /// Load the configured `MemorusConfig` (or default) and fold its
+    /// authoritative sections into the `DaemonConfig` so the orchestrator's
+    /// consolidate + curator settings come from the config file when one is
+    /// provided. Factored out of `start` so it is unit-testable without binding
+    /// a socket.
+    ///
+    /// When `memorus_config_path` is set the file is authoritative for
+    /// `consolidate`, `curator` (bridged from `[ace.curator]`), and the IPC
+    /// `socket_path` (`[daemon] ipc_path`). On the no-config path the struct
+    /// defaults apply unchanged.
+    fn resolve_daemon_config(
+        mut config: DaemonConfig,
+    ) -> Result<(DaemonConfig, memorus_core::config::MemorusConfig)> {
+        let memorus_config = match &config.memorus_config_path {
+            Some(path) => memorus_core::config::MemorusConfig::from_file(path).map_err(|e| {
+                DaemonError::NotAvailable(format!(
+                    "failed to load config '{}': {e}",
+                    path.display()
+                ))
+            })?,
+            None => memorus_core::config::MemorusConfig::default(),
+        };
+        if config.memorus_config_path.is_some() {
+            config.consolidate = memorus_config.ace.consolidate.clone();
+            config.curator = (&memorus_config.ace.curator).into();
+            config.socket_path = memorus_config.daemon.ipc_path.clone();
+        }
+        Ok((config, memorus_config))
     }
 
     /// Start the daemon server: write PID, bind IPC, spawn watchdog, accept loop.
@@ -121,7 +293,15 @@ impl DaemonServer {
         // 2. Write PID file
         Self::write_pid(&config.pid_path)?;
 
-        let server = DaemonServer::new(config);
+        // Resolve the full config: the config file (when provided) is
+        // authoritative for the consolidate + curator settings and the IPC
+        // socket path. Build the shared memory engine from it so the daemon
+        // consolidates over — and durably persists to — a real store.
+        let (config, memorus_config) = Self::resolve_daemon_config(config)?;
+        let memory = crate::memory_factory::build_memory_from_config(memorus_config)
+            .await
+            .map_err(|e| DaemonError::NotAvailable(format!("memory init failed: {e}")))?;
+        let server = DaemonServer::with_memory(config, Arc::new(memory));
 
         // 3. Bind IPC listener
         let listener = IpcListener::bind(&server.config.socket_path).await?;
@@ -156,11 +336,28 @@ impl DaemonServer {
                 accept_result = listener.accept() => {
                     match accept_result {
                         Ok(stream) => {
+                            // Acquire a connection permit before spawning a
+                            // handler. If the cap is reached the connection is
+                            // rejected (dropped) rather than spawning an
+                            // unbounded number of tasks.
+                            let permit = match self.conn_limit.clone().try_acquire_owned() {
+                                Ok(p) => p,
+                                Err(_) => {
+                                    warn!(
+                                        "Connection cap ({MAX_CONCURRENT_CONNECTIONS}) reached, \
+                                         rejecting new connection"
+                                    );
+                                    // `stream` is dropped here, closing the socket.
+                                    continue;
+                                }
+                            };
                             let sessions = self.sessions.clone();
                             let last_activity = self.last_activity.clone();
                             let shutdown_signal = self.shutdown_signal.clone();
                             let orchestrator = self.orchestrator.clone();
                             tokio::spawn(async move {
+                                // Hold the permit for the connection lifetime.
+                                let _permit = permit;
                                 let handler = ConnectionHandler {
                                     sessions,
                                     last_activity,
@@ -266,8 +463,13 @@ impl DaemonServer {
     }
 
     /// Read-only access to the orchestrator (useful for tests).
-    pub fn orchestrator(&self) -> Arc<IdleOrchestrator<NoopAdapter>> {
+    pub fn orchestrator(&self) -> Arc<IdleOrchestrator<AsyncMemoryAdapter>> {
         self.orchestrator.clone()
+    }
+
+    /// Read-only access to the shared memory engine (useful for tests).
+    pub fn memory(&self) -> Arc<AsyncMemory> {
+        self.memory.clone()
     }
 
     /// Spawn an idle watchdog task that shuts down the daemon when no sessions
@@ -327,7 +529,7 @@ impl DaemonServer {
         sessions: &RwLock<HashMap<String, SessionInfo>>,
         last_activity: &RwLock<Instant>,
         shutdown_signal: &Notify,
-        orchestrator: Option<&Arc<IdleOrchestrator<NoopAdapter>>>,
+        orchestrator: Option<&Arc<IdleOrchestrator<AsyncMemoryAdapter>>>,
         req: &RpcRequest,
     ) -> RpcResponse {
         Self::touch_activity(last_activity).await;
@@ -436,7 +638,7 @@ struct ConnectionHandler {
     sessions: Arc<RwLock<HashMap<String, SessionInfo>>>,
     last_activity: Arc<RwLock<Instant>>,
     shutdown_signal: Arc<Notify>,
-    orchestrator: Arc<IdleOrchestrator<NoopAdapter>>,
+    orchestrator: Arc<IdleOrchestrator<AsyncMemoryAdapter>>,
 }
 
 impl ConnectionHandler {
@@ -444,7 +646,18 @@ impl ConnectionHandler {
         let (mut reader, mut writer) = stream.into_split();
 
         loop {
-            let line = read_line(&mut reader).await?;
+            // Bound how long we wait for the next request. A client that
+            // connects but never sends data is dropped after READ_TIMEOUT
+            // instead of stalling the handler task (and its permit) forever.
+            let line = match tokio::time::timeout(READ_TIMEOUT, read_line(&mut reader)).await {
+                Ok(result) => result?,
+                Err(_elapsed) => {
+                    // Treat an idle timeout as a benign disconnect: the accept
+                    // loop logs ConnectionClosed at debug level, not error.
+                    debug!("Connection idle for {READ_TIMEOUT:?}, closing");
+                    return Err(DaemonError::ConnectionClosed);
+                }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -480,6 +693,26 @@ impl ConnectionHandler {
 
         Ok(())
     }
+}
+
+/// Build a default in-memory [`AsyncMemory`] synchronously, regardless of the
+/// caller's runtime flavor. `DaemonServer::new` is invoked from current-thread
+/// test runtimes where `block_on`/`block_in_place` would panic, so the build
+/// runs on a dedicated thread with its own runtime. Used only for the
+/// test-friendly default; production goes through `start` -> `with_memory`.
+fn futures_block_on_default_memory() -> AsyncMemory {
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build default-memory runtime");
+            rt.block_on(AsyncMemory::default_async())
+                .expect("build default AsyncMemory")
+        })
+        .join()
+        .expect("default-memory thread panicked")
+    })
 }
 
 /// Check if a process with the given PID is still alive.
@@ -523,6 +756,51 @@ mod tests {
         assert_eq!(cfg.idle_timeout_secs, 300);
         assert!(cfg.pid_path.to_string_lossy().contains("daemon.pid"));
         assert!(cfg.socket_path.contains("daemon.sock"));
+        // The bridged ace default flows in (dedup 0.9, not the old 0.8).
+        assert!((cfg.curator.dedup_threshold - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_resolve_daemon_config_folds_curator_from_file() {
+        use std::io::Write;
+        let toml_content = r#"
+[ace.curator]
+dedup_threshold = 0.95
+
+[ace.retrieval]
+semantic_weight = 0.25
+recency_weight = 0.25
+frequency_weight = 0.25
+decay_weight = 0.25
+
+[daemon]
+ipc_path = "/tmp/custom-daemon.sock"
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon-config.toml");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(toml_content.as_bytes()).unwrap();
+
+        let base = DaemonConfig {
+            memorus_config_path: Some(path),
+            ..DaemonConfig::default()
+        };
+        let (resolved, _memorus) =
+            DaemonServer::resolve_daemon_config(base).expect("resolve");
+        // The [ace.curator] dedup_threshold reaches the daemon's curator config.
+        assert!((resolved.curator.dedup_threshold - 0.95).abs() < 1e-6);
+        // The [daemon] ipc_path overrides the socket path.
+        assert_eq!(resolved.socket_path, "/tmp/custom-daemon.sock");
+    }
+
+    #[test]
+    fn test_resolve_daemon_config_no_file_keeps_defaults() {
+        let base = DaemonConfig::default();
+        let (resolved, _memorus) =
+            DaemonServer::resolve_daemon_config(base.clone()).expect("resolve");
+        // No config file: struct defaults survive unchanged.
+        assert!((resolved.curator.dedup_threshold - 0.9).abs() < 1e-6);
+        assert_eq!(resolved.socket_path, base.socket_path);
     }
 
     #[test]

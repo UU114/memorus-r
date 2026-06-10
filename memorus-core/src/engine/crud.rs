@@ -14,11 +14,14 @@ use crate::error::{MemoryError, Result};
 use crate::filter::{CompareOp, FilterExpression};
 use crate::memory::{AddResult, AddResultItem, MemoryEvent, SearchResult, UpdateResult};
 use crate::models::bullet::VerifiedStatus;
-use crate::models::{Anchor, BulletMetadata};
+use crate::models::{Anchor, BulletMetadata, Scope, SourceRef};
 use crate::traits::embedder::{Embedder, MemoryAction};
 use crate::traits::llm_provider::{LlmProvider, LlmResponse, Message};
+use crate::traits::pipeline::{
+    IngestPipeline, RankOptions, RecallSnapshot, SearchPipeline,
+};
 use crate::traits::reranker::{Document, Reranker};
-use crate::traits::vector_store::{Payload, VectorStore};
+use crate::traits::vector_store::{Payload, VectorRecord, VectorStore};
 use crate::traits::verifier::{VerificationOutcome, Verifier};
 
 #[cfg(feature = "history-sqlite")]
@@ -47,6 +50,56 @@ const DEFAULT_COLLECTION: &str = "memories";
 const DEFAULT_DIMENSION: usize = 384;
 
 // ---------------------------------------------------------------------------
+// MetadataPatchEntry
+// ---------------------------------------------------------------------------
+
+/// Backend-neutral set of metadata fields a single bullet may be patched with
+/// by [`MemoryCrudEngine::persist_metadata_patch`].
+///
+/// This mirrors the consolidate executor's patch shape but lives in
+/// `memorus-core` so the durable persist path has no dependency on
+/// `memorus-ace`; the daemon adapter converts the executor's patch into this
+/// type at the boundary. `conflict_resolution` is carried as a pre-serialized
+/// JSON blob so the core stays agnostic of the executor's `ConflictType`.
+///
+/// All fields are optional; a `None` field leaves the existing payload key
+/// untouched on rewrite.
+#[derive(Debug, Clone, Default)]
+pub struct MetadataPatchEntry {
+    /// Replacement provenance source list (merge winner enrichment).
+    pub sources: Option<Vec<SourceRef>>,
+    /// UUIDs this bullet now supersedes (merge winner -> losers).
+    pub supersedes: Option<Vec<Uuid>>,
+    /// UUID that superseded this bullet (merge loser -> winner).
+    pub superseded_by: Option<Uuid>,
+    /// Low-confidence conflict markers (retrieval downweight).
+    pub conflict_with: Option<Vec<Uuid>>,
+    /// Pre-serialized audit blob for an auto-resolved conflict.
+    pub conflict_resolution_json: Option<Value>,
+    /// New `updated_at` timestamp.
+    pub updated_at: Option<chrono::DateTime<Utc>>,
+}
+
+// ---------------------------------------------------------------------------
+// AddOptions
+// ---------------------------------------------------------------------------
+
+/// Options for the canonical [`MemoryCrudEngine::add_with_options`] entry point.
+///
+/// `scope` defaults to [`Scope::Global`], preserving the behavior of the
+/// pre-scope `add`/`add_with_anchors` signatures that delegate here.
+#[derive(Default)]
+pub struct AddOptions {
+    pub user_id: Option<String>,
+    pub agent_id: Option<String>,
+    pub run_id: Option<String>,
+    pub metadata: Option<HashMap<String, Value>>,
+    pub infer: bool,
+    pub anchors: Vec<Anchor>,
+    pub scope: Scope,
+}
+
+// ---------------------------------------------------------------------------
 // MemoryCrudEngine
 // ---------------------------------------------------------------------------
 
@@ -55,13 +108,25 @@ const DEFAULT_DIMENSION: usize = 384;
 /// This is the backend for both AsyncMemory and Memory facades.
 /// It composes VectorStore, Embedder, LlmProvider, and HistoryManager.
 pub struct MemoryCrudEngine {
-    vector_store: Box<dyn VectorStore>,
+    // `Arc` (not `Box`) so the recall write-back task can be `tokio::spawn`ed
+    // with a cheaply-cloned store handle. Constructors keep `Box` params and
+    // convert via `Arc::from`; all `self.vector_store.x()` call sites are
+    // unchanged thanks to deref coercion.
+    vector_store: Arc<dyn VectorStore>,
     embedder: Option<Box<dyn Embedder>>,
     llm: Option<Box<dyn LlmProvider>>,
     reranker: Option<Box<dyn Reranker>>,
     /// STORY-R102 — optional trust-layer verifier. When `None`, the search
     /// path skips verification entirely (zero-cost for verifier-off setups).
     verifier: Option<Arc<dyn Verifier>>,
+    /// ACE ingest hook (Sanitize -> Reflect -> Curate). `None` ⇒ direct add.
+    ingest_pipeline: Option<Arc<dyn IngestPipeline>>,
+    /// ACE search hook (hybrid rank + recall reinforcement). `None` ⇒ legacy
+    /// rerank / plain search path.
+    search_pipeline: Option<Arc<dyn SearchPipeline>>,
+    /// In-flight recall reinforcement write-back tasks. Drained by
+    /// [`Self::flush_recall_writebacks`] for deterministic test/shutdown.
+    recall_writebacks: tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// STORY-R103 — verification policy + trust multipliers. Even when the
     /// `verifier` slot is empty this stays populated with defaults so the
     /// engine never has to branch on `Option`. The `policy` field drives
@@ -116,16 +181,32 @@ impl MemoryCrudEngine {
         config: MemoryConfig,
     ) -> Self {
         Self {
-            vector_store,
+            vector_store: Arc::from(vector_store),
             embedder,
             llm,
             reranker,
             verifier,
+            ingest_pipeline: None,
+            search_pipeline: None,
+            recall_writebacks: tokio::sync::Mutex::new(Vec::new()),
             verification,
             #[cfg(feature = "history-sqlite")]
             history,
             config,
         }
+    }
+
+    /// Inject the ACE ingest / search pipelines after construction.
+    ///
+    /// Kept separate from `new`/`with_verification` so their (many) call sites
+    /// stay unchanged. Both slots default to `None` (ACE disabled).
+    pub fn set_pipelines(
+        &mut self,
+        ingest: Option<Arc<dyn IngestPipeline>>,
+        search: Option<Arc<dyn SearchPipeline>>,
+    ) {
+        self.ingest_pipeline = ingest;
+        self.search_pipeline = search;
     }
 
     /// Return the collection name from config, falling back to default.
@@ -196,6 +277,11 @@ impl MemoryCrudEngine {
     /// (e.g., the Reflector pipeline) pass them in here; the anchors end
     /// up on every fact row produced by this call (single row for raw
     /// add, or N rows when `infer=true`).
+    ///
+    /// Anchors are non-empty ⇒ the direct path always runs (the ACE ingest
+    /// pipeline is bypassed): callers here already performed extraction, so
+    /// re-running the Reflector would be redundant and would break the
+    /// `add_with_anchors`/`apply_verification_patch` seeding contract.
     #[allow(clippy::too_many_arguments)]
     pub async fn add_with_anchors(
         &self,
@@ -207,10 +293,50 @@ impl MemoryCrudEngine {
         infer: bool,
         anchors: Vec<Anchor>,
     ) -> Result<AddResult> {
+        self.add_with_options(
+            content,
+            AddOptions {
+                user_id: user_id.map(|s| s.to_string()),
+                agent_id: agent_id.map(|s| s.to_string()),
+                run_id: run_id.map(|s| s.to_string()),
+                metadata,
+                infer,
+                anchors,
+                scope: Scope::Global,
+            },
+        )
+        .await
+    }
+
+    /// Canonical add entry point with explicit scope + options (P0-1 write
+    /// half, P0-3 ACE ingest).
+    ///
+    /// Branches:
+    /// * **ACE path** — taken when an [`IngestPipeline`] is attached AND no
+    ///   anchors were supplied. Runs Sanitize -> Reflect -> Curate; `?` on
+    ///   `process` is the fail-closed gate (a sanitizer failure persists
+    ///   nothing). `infer` is ignored on this path (the Reflector supersedes
+    ///   LLM fact extraction, matching the Python ingest pipeline).
+    /// * **Direct path** — taken when no ingest pipeline is attached OR anchors
+    ///   were supplied. Identical to the historical body, with `bullet.scope`
+    ///   now stamped from `opts.scope`.
+    pub async fn add_with_options(
+        &self,
+        content: &str,
+        opts: AddOptions,
+    ) -> Result<AddResult> {
         self.ensure_collection().await?;
 
+        if self.ingest_pipeline.is_some() && opts.anchors.is_empty() {
+            return self.add_ace(content, opts).await;
+        }
+        self.add_direct(content, opts).await
+    }
+
+    /// Direct (non-ACE) add path: LLM-infer or raw, one row per fact.
+    async fn add_direct(&self, content: &str, opts: AddOptions) -> Result<AddResult> {
         // Determine facts to store: either LLM-extracted or raw content
-        let facts = if infer {
+        let facts = if opts.infer {
             self.extract_facts(content).await
         } else {
             vec![content.to_string()]
@@ -220,52 +346,19 @@ impl MemoryCrudEngine {
 
         for fact in &facts {
             let mut bullet = BulletMetadata::new(fact.clone());
-            bullet.user_id = user_id.map(|s| s.to_string());
-            bullet.agent_id = agent_id.map(|s| s.to_string());
-            bullet.run_id = run_id.map(|s| s.to_string());
-            if let Some(ref extra) = metadata {
+            bullet.user_id = opts.user_id.clone();
+            bullet.agent_id = opts.agent_id.clone();
+            bullet.run_id = opts.run_id.clone();
+            // P0-1 write half — stamp the requested scope on the stored row.
+            bullet.scope = opts.scope.clone();
+            if let Some(ref extra) = opts.metadata {
                 bullet.metadata = extra.clone();
             }
             // STORY-R100 — attach caller-provided anchors. Cloned per-row
             // so multi-fact inserts (`infer=true`) all persist the same set.
-            bullet.anchors = anchors.clone();
+            bullet.anchors = opts.anchors.clone();
 
-            // Generate embedding if embedder is available
-            let embedding = if let Some(ref embedder) = self.embedder {
-                let vec = embedder.embed(fact, Some(MemoryAction::Add)).await?;
-                bullet.embedding = Some(vec.clone());
-                vec
-            } else {
-                // Zero vector fallback when no embedder is configured
-                vec![0.0f32; self.embedding_dimension()]
-            };
-
-            let payload = bullet_to_payload(&bullet);
-            let col = self.collection_name();
-            let ids = self
-                .vector_store
-                .insert(col, &[embedding], &[payload])
-                .await?;
-            let stored_id = ids.into_iter().next().unwrap_or_else(|| bullet.id.to_string());
-
-            // Record history
-            #[cfg(feature = "history-sqlite")]
-            if let Some(ref history) = self.history {
-                let now = Utc::now().to_rfc3339();
-                let record = HistoryRecord {
-                    id: None,
-                    memory_id: stored_id.clone(),
-                    old_memory: None,
-                    new_memory: Some(fact.clone()),
-                    event: HistoryEvent::Add,
-                    created_at: now.clone(),
-                    updated_at: now,
-                    is_deleted: false,
-                    actor_id: user_id.map(|s| s.to_string()),
-                    role: None,
-                };
-                history.add_history(record).await?;
-            }
+            let stored_id = self.insert_bullet(&mut bullet).await?;
 
             results.push(AddResultItem {
                 id: stored_id,
@@ -275,6 +368,185 @@ impl MemoryCrudEngine {
         }
 
         Ok(AddResult { results })
+    }
+
+    /// ACE ingest path: Sanitize -> Reflect -> Curate, then persist.
+    async fn add_ace(&self, content: &str, opts: AddOptions) -> Result<AddResult> {
+        let pipeline = self
+            .ingest_pipeline
+            .as_ref()
+            .expect("add_ace guarded by ingest_pipeline.is_some()");
+        let col = self.collection_name();
+
+        // Load existing bullets for the Curator. Capped at 500 to bound the
+        // O(candidates × existing) similarity pass; the dedup window is the
+        // recent corpus, which this covers in the common case.
+        let scope_filter = build_scope_filter(
+            opts.user_id.as_deref(),
+            opts.agent_id.as_deref(),
+            None,
+        );
+        let records = self
+            .vector_store
+            .list(col, scope_filter.as_ref(), Some(500))
+            .await?;
+        let mut existing = Vec::with_capacity(records.len());
+        for r in &records {
+            if let Ok(b) = payload_to_bullet(&r.payload, &r.id, r.vector.as_deref()) {
+                existing.push(b);
+            }
+        }
+
+        // `?` here is the fail-closed gate: an Err returns before ANY
+        // persistence, so a sanitizer failure can never leak raw content.
+        let outcome = pipeline.process(content, &existing, &opts.scope).await?;
+
+        let mut results = Vec::new();
+
+        // raw_fallback: reflector found no candidates ⇒ persist the SANITIZED
+        // content as a single bullet (never the raw input).
+        if let Some(sanitized) = outcome.raw_fallback {
+            let mut bullet = BulletMetadata::new(sanitized.clone());
+            self.stamp_bullet(&mut bullet, &opts);
+            let stored_id = self.insert_bullet(&mut bullet).await?;
+            results.push(AddResultItem {
+                id: stored_id,
+                memory: sanitized,
+                event: MemoryEvent::Add,
+            });
+            return Ok(AddResult { results });
+        }
+
+        // to_add: stamp ids/metadata/scope, then insert.
+        for mut bullet in outcome.to_add {
+            let memory = bullet.content.clone();
+            self.stamp_bullet(&mut bullet, &opts);
+            let stored_id = self.insert_bullet(&mut bullet).await?;
+            results.push(AddResultItem {
+                id: stored_id,
+                memory,
+                event: MemoryEvent::Add,
+            });
+        }
+
+        // to_merge: resolve the record id and update content. Merge failures
+        // are logged + skipped — never abort the batch (parity with Python).
+        for m in outcome.to_merge {
+            match self.resolve_record_id(&m.existing_id.to_string()).await {
+                Ok(Some((record_id, _))) => match self.update(&record_id, &m.content).await {
+                    Ok(_) => results.push(AddResultItem {
+                        id: record_id,
+                        memory: m.content,
+                        event: MemoryEvent::Update,
+                    }),
+                    Err(e) => {
+                        tracing::warn!(id = %m.existing_id, error = %e, "ace merge update failed; skipping");
+                    }
+                },
+                Ok(None) => {
+                    tracing::debug!(id = %m.existing_id, "ace merge target missing; skipping");
+                }
+                Err(e) => {
+                    tracing::warn!(id = %m.existing_id, error = %e, "ace merge resolve failed; skipping");
+                }
+            }
+        }
+
+        Ok(AddResult { results })
+    }
+
+    /// Stamp caller scope/ids/metadata onto a pipeline-produced bullet.
+    ///
+    /// Caller metadata keys are merged in WITHOUT overwriting keys the pipeline
+    /// already set. Scope is forced to `opts.scope` only when the pipeline left
+    /// the default `Global` (the pipeline may legitimately set a scope itself).
+    fn stamp_bullet(&self, bullet: &mut BulletMetadata, opts: &AddOptions) {
+        bullet.user_id = opts.user_id.clone();
+        bullet.agent_id = opts.agent_id.clone();
+        bullet.run_id = opts.run_id.clone();
+        if bullet.scope == Scope::Global {
+            bullet.scope = opts.scope.clone();
+        }
+        if let Some(ref extra) = opts.metadata {
+            for (k, v) in extra {
+                bullet.metadata.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+
+    /// Embed (if an embedder is configured and the bullet has no embedding),
+    /// persist the bullet, and record an Add history entry. Returns the stored
+    /// record id. Shared by the direct and ACE add paths.
+    async fn insert_bullet(&self, bullet: &mut BulletMetadata) -> Result<String> {
+        let embedding = if let Some(ref existing) = bullet.embedding {
+            existing.clone()
+        } else if let Some(ref embedder) = self.embedder {
+            let vec = embedder.embed(&bullet.content, Some(MemoryAction::Add)).await?;
+            bullet.embedding = Some(vec.clone());
+            vec
+        } else {
+            // Zero vector fallback when no embedder is configured.
+            vec![0.0f32; self.embedding_dimension()]
+        };
+
+        let payload = bullet_to_payload(bullet);
+        let col = self.collection_name();
+        let ids = self
+            .vector_store
+            .insert(col, &[embedding], &[payload])
+            .await?;
+        let stored_id = ids
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| bullet.id.to_string());
+
+        #[cfg(feature = "history-sqlite")]
+        if let Some(ref history) = self.history {
+            let now = Utc::now().to_rfc3339();
+            let record = HistoryRecord {
+                id: None,
+                memory_id: stored_id.clone(),
+                old_memory: None,
+                new_memory: Some(bullet.content.clone()),
+                event: HistoryEvent::Add,
+                created_at: now.clone(),
+                updated_at: now,
+                is_deleted: false,
+                actor_id: bullet.user_id.clone(),
+                role: None,
+            };
+            history.add_history(record).await?;
+        }
+
+        Ok(stored_id)
+    }
+
+    /// Resolve a bullet UUID (payload "id") to its vector-store record id.
+    ///
+    /// Callers normally hand us the bullet UUID, which is NOT the same as the
+    /// store's internal record id. Try the direct lookup first, then fall back
+    /// to a list-and-match by payload "id". Returns `None` when not found.
+    async fn resolve_record_id(
+        &self,
+        id: &str,
+    ) -> Result<Option<(String, VectorRecord)>> {
+        let col = self.collection_name();
+        if let Some(r) = self.vector_store.get(col, id).await? {
+            return Ok(Some((id.to_string(), r)));
+        }
+        let all = self.vector_store.list(col, None, None).await?;
+        Ok(all.into_iter().find_map(|r| {
+            let matches = r
+                .payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|payload_id| payload_id == id);
+            if matches {
+                Some((r.id.clone(), r))
+            } else {
+                None
+            }
+        }))
     }
 
     // -----------------------------------------------------------------------
@@ -305,17 +577,25 @@ impl MemoryCrudEngine {
         let limit = limit.unwrap_or(10);
         let col = self.collection_name();
         let rerank_active = self.reranker.is_some() && rerank != Some(false);
-        // STORY-R102 — verifier runs only when a Verifier was injected. The
-        // Option check is the fast zero-cost gate; no work is done otherwise.
-        let verifier_active = self.verifier.is_some();
+        // ACE search pipeline needs a wider candidate pool to rank over even
+        // without a reranker, so it shares the rerank over-fetch formula below.
+        let ace_active = self.search_pipeline.is_some();
+        // STORY-R102 — verifier runs only when a Verifier was injected AND the
+        // `verification.enabled` master switch is on. Setting `enabled = false`
+        // must fully bypass verification + write-back even if a Verifier is
+        // wired. Mirrors how the Python side gates the history/verification
+        // layers on `config.enabled`. The Option check is the fast zero-cost
+        // gate; no work is done when either condition is unmet.
+        let verifier_active = self.verifier.is_some() && self.verification.enabled;
 
         if let Some(ref embedder) = self.embedder {
             // Semantic search path
             let query_vec = embedder.embed(query, Some(MemoryAction::Search)).await?;
 
-            // Over-fetch candidates when reranking so the reranker has room
-            // to reshuffle; cap to keep single-shot latency bounded.
-            let fetch_n = if rerank_active {
+            // Over-fetch candidates when reranking OR running the ACE search
+            // pipeline so there is room to reshuffle / rank; cap to keep
+            // single-shot latency bounded.
+            let fetch_n = if rerank_active || ace_active {
                 (limit.saturating_mul(4)).clamp(limit, 100)
             } else {
                 limit
@@ -362,6 +642,26 @@ impl MemoryCrudEngine {
             } else {
                 (outcomes, 0u64)
             };
+
+            // P0-5/P0-4 — ACE hybrid ranking + recall reinforcement. Runs after
+            // the verifier policy stages (whose Demote multiply feeds the
+            // semantic component below) and supersedes the legacy rerank/plain
+            // paths when a search pipeline is attached.
+            if let Some(pipeline) = self.search_pipeline.as_ref() {
+                return self
+                    .search_ace(
+                        pipeline.as_ref(),
+                        query,
+                        &query_vec,
+                        raw_results,
+                        outcomes,
+                        dropped_stale_count,
+                        limit,
+                        threshold,
+                        rerank_active,
+                    )
+                    .await;
+            }
 
             if rerank_active {
                 // Transform retrieval hits → Document → reranker → SearchResult.
@@ -452,6 +752,33 @@ impl MemoryCrudEngine {
                 });
             }
             Ok(results)
+        } else if let Some(pipeline) = self.search_pipeline.as_ref() {
+            // No-embedder + ACE: hydrate the listed records and rank in the
+            // Generator's Degraded mode (L1-L3 keyword search) with no query
+            // embedding. A real parity win over the unscored list below.
+            // Over-fetch so the keyword ranker has a candidate pool.
+            let fetch_n = (limit.saturating_mul(4)).clamp(limit, 100);
+            let records = self.vector_store.list(col, filters, Some(fetch_n)).await?;
+            let raw_results: Vec<crate::traits::vector_store::VectorSearchResult> = records
+                .into_iter()
+                .map(|r| crate::traits::vector_store::VectorSearchResult {
+                    id: r.id,
+                    score: 0.0,
+                    payload: r.payload,
+                })
+                .collect();
+            self.search_ace(
+                pipeline.as_ref(),
+                query,
+                &[],
+                raw_results,
+                Vec::new(),
+                0,
+                limit,
+                threshold,
+                false,
+            )
+            .await
         } else {
             // Fallback: list all and return without scoring. Verifier is
             // intentionally NOT invoked here — the no-embedder path is a
@@ -478,6 +805,262 @@ impl MemoryCrudEngine {
                 })
                 .collect();
             Ok(results)
+        }
+    }
+
+    /// ACE hybrid-ranking search path (P0-4/P0-5).
+    ///
+    /// `query_vec` may be empty (no-embedder Degraded mode), in which case the
+    /// Generator runs L1-L3 keyword-only ranking. When `rerank_active`, the
+    /// budget-trimmed ranked set is re-scored by the reranker.
+    #[allow(clippy::too_many_arguments)]
+    async fn search_ace(
+        &self,
+        pipeline: &dyn SearchPipeline,
+        query: &str,
+        query_vec: &[f32],
+        raw_results: Vec<crate::traits::vector_store::VectorSearchResult>,
+        outcomes: Vec<Option<VerificationOutcome>>,
+        dropped_stale_count: u64,
+        limit: usize,
+        threshold: Option<f64>,
+        rerank_active: bool,
+    ) -> Result<Vec<SearchResult>> {
+        let col = self.collection_name();
+
+        // 1. Hydrate every candidate; index by bullet UUID, keep the record id
+        //    + payload + verification outcome alongside. Also build the
+        //    semantic-score override map (post-policy vsr.score).
+        let mut bullets: Vec<BulletMetadata> = Vec::with_capacity(raw_results.len());
+        let mut by_bullet_id: HashMap<Uuid, usize> = HashMap::with_capacity(raw_results.len());
+        let mut record_id_by_idx: Vec<String> = Vec::with_capacity(raw_results.len());
+        let mut payload_by_idx: Vec<Payload> = Vec::with_capacity(raw_results.len());
+        let mut outcome_by_bullet: HashMap<Uuid, VerificationOutcome> = HashMap::new();
+        let mut semantic_scores: HashMap<String, f64> = HashMap::with_capacity(raw_results.len());
+
+        for (i, vsr) in raw_results.iter().enumerate() {
+            let bullet = match payload_to_bullet(&vsr.payload, &vsr.id, None) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let bid = bullet.id;
+            semantic_scores.insert(bid.to_string(), vsr.score.clamp(0.0, 1.0));
+            if let Some(Some(outcome)) = outcomes.get(i) {
+                outcome_by_bullet.insert(bid, outcome.clone());
+            }
+            let idx = bullets.len();
+            by_bullet_id.insert(bid, idx);
+            record_id_by_idx.push(vsr.id.clone());
+            payload_by_idx.push(vsr.payload.clone());
+            bullets.push(bullet);
+        }
+
+        // 2. Rank. token_budget=None lets the pipeline impl apply its own
+        //    configured default (config ownership stays at the pipeline).
+        let query_embedding = if query_vec.is_empty() {
+            None
+        } else {
+            Some(query_vec)
+        };
+        let rank_opts = RankOptions {
+            limit,
+            min_score: 0.0,
+            token_budget: None,
+            scope: None,
+            semantic_scores,
+        };
+        let ranked = pipeline.rank(query, query_embedding, &bullets, &rank_opts);
+
+        // 3. Optionally rerank the budget-trimmed set (≤ limit already).
+        let final_order: Vec<(Uuid, f64, usize)> = if rerank_active {
+            let documents: Vec<Document> = ranked
+                .iter()
+                .filter_map(|rb| by_bullet_id.get(&rb.id).map(|&idx| (rb, idx)))
+                .map(|(rb, idx)| Document {
+                    id: record_id_by_idx[idx].clone(),
+                    content: payload_by_idx[idx]
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    metadata: payload_by_idx[idx].clone(),
+                    original_score: rb.score.clamp(0.0, 1.0) as f32,
+                })
+                .collect();
+            let reranker = self.reranker.as_ref().expect("rerank_active guarded");
+            let reranked = reranker.rerank(query, &documents, limit).await?;
+            // Map reranked Documents back to bullet ids via record-id lookup.
+            let idx_by_record: HashMap<&str, usize> = record_id_by_idx
+                .iter()
+                .enumerate()
+                .map(|(i, rid)| (rid.as_str(), i))
+                .collect();
+            reranked
+                .into_iter()
+                .filter_map(|rd| {
+                    let idx = *idx_by_record.get(rd.document.id.as_str())?;
+                    let score = (rd.rerank_score.clamp(0.0, 1.0)) as f64;
+                    Some((bullets[idx].id, score, idx))
+                })
+                .collect()
+        } else {
+            ranked
+                .iter()
+                .filter_map(|rb| by_bullet_id.get(&rb.id).map(|&idx| (rb.id, rb.score, idx)))
+                .collect()
+        };
+
+        // 4. Assemble results, applying threshold against the final score.
+        let mut results = Vec::with_capacity(final_order.len());
+        let mut returned_bullets: Vec<BulletMetadata> = Vec::with_capacity(final_order.len());
+        let mut returned_record_ids: Vec<String> = Vec::with_capacity(final_order.len());
+        for (bid, score, idx) in final_order {
+            if let Some(t) = threshold {
+                if score < t {
+                    continue;
+                }
+            }
+            let (verified_status, trust_score) = outcome_by_bullet
+                .get(&bid)
+                .map(|o| (Some(o.verified_status), o.trust_score))
+                .unwrap_or((None, None));
+            let memory = payload_by_idx[idx]
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            results.push(SearchResult {
+                id: record_id_by_idx[idx].clone(),
+                memory,
+                score,
+                metadata: payload_by_idx[idx].clone(),
+                verified_status,
+                trust_score,
+                dropped_stale_count,
+            });
+            returned_bullets.push(bullets[idx].clone());
+            returned_record_ids.push(record_id_by_idx[idx].clone());
+        }
+
+        // 5. Reinforcement (P0-4): persist a recall boost for the FINAL returned
+        //    set off the hot path. Search returns immediately.
+        //
+        //    Lost-update fix: the increment is computed INSIDE the task from the
+        //    FRESHLY fetched payload, not from the search-time snapshot. Two
+        //    concurrent searches (or two back-to-back searches before the first
+        //    write-back lands) both observed the same pre-boost `recall_count`;
+        //    writing the snapshot-derived value made them both persist the same
+        //    count and silently drop an increment. By re-running the pipeline's
+        //    reinforcement math against the just-read count, each write-back
+        //    builds on the previously persisted value and the boosts accumulate.
+        let snaps: Vec<RecallSnapshot> = returned_bullets
+            .iter()
+            .map(|b| RecallSnapshot {
+                id: b.id,
+                recall_count: b.recall_count,
+                decay_weight: b.decay_weight,
+                created_at: b.created_at,
+            })
+            .collect();
+        // Use the search-time reinforcement only as the enable gate: an empty
+        // result means recall-boost is disabled in config, so skip write-back.
+        let gate = pipeline.reinforce(&snaps);
+        if !gate.is_empty() {
+            // The record ids whose recall state must be reinforced. The actual
+            // boosted values are recomputed per-record inside the task.
+            let record_ids: Vec<String> = gate
+                .iter()
+                .filter_map(|u| {
+                    returned_bullets
+                        .iter()
+                        .zip(returned_record_ids.iter())
+                        .find(|(b, _)| b.id == u.id)
+                        .map(|(_, rid)| rid.clone())
+                })
+                .collect();
+            // Own a `'static` handle to the same pipeline for the spawned task.
+            // `search_ace` is only reached when `search_pipeline` is `Some`, so
+            // this clone always yields the active pipeline.
+            let pipeline = self.search_pipeline.clone();
+            if let (false, Some(pipeline)) = (record_ids.is_empty(), pipeline) {
+                let store = Arc::clone(&self.vector_store);
+                let col = col.to_string();
+                let handle = tokio::spawn(async move {
+                    for record_id in record_ids {
+                        // Read-modify-write: fetch the CURRENT payload, recompute
+                        // the boost from its fresh recall state, rewrite. Errors
+                        // logged at debug, never raised.
+                        let existing = match store.get(&col, &record_id).await {
+                            Ok(Some(r)) => r,
+                            Ok(None) => continue,
+                            Err(e) => {
+                                tracing::debug!(id = %record_id, error = %e, "recall write-back get failed");
+                                continue;
+                            }
+                        };
+                        let mut payload = existing.payload;
+                        // Hydrate the fresh payload so the reinforcement math runs
+                        // against the persisted recall_count, not the stale
+                        // search-time snapshot.
+                        let fresh = match payload_to_bullet(&payload, &record_id, None) {
+                            Ok(b) => b,
+                            Err(e) => {
+                                tracing::debug!(id = %record_id, error = %e, "recall write-back hydrate failed");
+                                continue;
+                            }
+                        };
+                        let fresh_snap = RecallSnapshot {
+                            id: fresh.id,
+                            recall_count: fresh.recall_count,
+                            decay_weight: fresh.decay_weight,
+                            created_at: fresh.created_at,
+                        };
+                        let Some(up) = pipeline.reinforce(&[fresh_snap]).into_iter().next() else {
+                            // Gate flipped to disabled between snapshot and task,
+                            // or no detail produced — nothing to persist.
+                            continue;
+                        };
+                        payload.insert(
+                            "recall_count".to_string(),
+                            Value::Number(up.recall_count.into()),
+                        );
+                        if let Some(n) = serde_json::Number::from_f64(up.decay_weight) {
+                            payload.insert("decay_weight".to_string(), Value::Number(n));
+                        }
+                        payload.insert(
+                            "last_recall".to_string(),
+                            Value::String(up.last_recall.to_rfc3339()),
+                        );
+                        if let Err(e) =
+                            store.update(&col, &record_id, None, Some(&payload)).await
+                        {
+                            tracing::debug!(id = %record_id, error = %e, "recall write-back update failed");
+                        }
+                    }
+                });
+                let mut guard = self.recall_writebacks.lock().await;
+                // Opportunistically drop finished handles so the vec doesn't
+                // grow unbounded across searches between flushes.
+                guard.retain(|h| !h.is_finished());
+                guard.push(handle);
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Drain and await all in-flight recall reinforcement write-backs.
+    ///
+    /// Determinism seam: tests call this before asserting on persisted
+    /// `recall_count`, and graceful shutdown calls it so in-flight boosts are
+    /// not lost. `JoinError` (panicked task) is ignored.
+    pub async fn flush_recall_writebacks(&self) {
+        let handles: Vec<_> = {
+            let mut guard = self.recall_writebacks.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for handle in handles {
+            let _ = handle.await;
         }
     }
 
@@ -566,6 +1149,7 @@ impl MemoryCrudEngine {
             VerificationPolicy::Demote => {
                 let stale_mul = self.verification.stale_trust_score as f64;
                 let unverifiable_mul = self.verification.unverifiable_trust_score as f64;
+                let mut outcomes = outcomes;
                 for (vsr, slot) in raw_results.iter_mut().zip(outcomes.iter()) {
                     let Some(outcome) = slot else { continue };
                     let mul = match outcome.verified_status {
@@ -577,7 +1161,26 @@ impl MemoryCrudEngine {
                     };
                     vsr.score *= mul;
                 }
-                (outcomes, 0)
+                // Re-sort by descending score so demoted (stale/unverifiable)
+                // rows sink below un-demoted ones; callers expect the candidate
+                // list ordered by score. Mirrors Python
+                // `RetrievalPipeline._apply_stale_policy` ("demote" branch),
+                // which re-sorts after multiplying. `raw_results` and `outcomes`
+                // are indexed in parallel downstream (persist_verification_batch
+                // zips them), so we permute both together to keep them aligned.
+                let mut paired: Vec<_> =
+                    raw_results.drain(..).zip(outcomes.drain(..)).collect();
+                paired.sort_by(|a, b| {
+                    b.0.score
+                        .partial_cmp(&a.0.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut sorted_outcomes = Vec::with_capacity(paired.len());
+                for (vsr, slot) in paired {
+                    raw_results.push(vsr);
+                    sorted_outcomes.push(slot);
+                }
+                (sorted_outcomes, 0)
             }
             VerificationPolicy::Drop => {
                 // Single-pass filter that keeps the two vectors aligned and
@@ -785,23 +1388,11 @@ impl MemoryCrudEngine {
         // Resolve the storage record id. Callers normally hand us the bullet
         // UUID (returned by ``BulletMetadata.id`` after a get_all round-trip),
         // which is *not* the same as the vector store's internal record id
-        // returned by ``insert``. We accept either: try the direct lookup
-        // first, then fall back to a list-and-match by payload "id".
-        let record = self.vector_store.get(col, id).await?;
-        let (record_id, existing) = match record {
-            Some(r) => (id.to_string(), r),
-            None => {
-                let all = self.vector_store.list(col, None, None).await?;
-                match all.into_iter().find(|r| {
-                    r.payload
-                        .get("id")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|payload_id| payload_id == id)
-                }) {
-                    Some(r) => (r.id.clone(), r),
-                    None => return Ok(false),
-                }
-            }
+        // returned by ``insert``. `resolve_record_id` accepts either: direct
+        // lookup first, then list-and-match by payload "id".
+        let (record_id, existing) = match self.resolve_record_id(id).await? {
+            Some(found) => found,
+            None => return Ok(false),
         };
 
         let mut payload = existing.payload.clone();
@@ -822,6 +1413,193 @@ impl MemoryCrudEngine {
             .await?;
 
         Ok(true)
+    }
+
+    // -----------------------------------------------------------------------
+    // 5c. decay sweep persistence
+    // -----------------------------------------------------------------------
+
+    /// Persist the outcome of a decay sweep back to the vector store.
+    ///
+    /// `weight_updates` rewrites each bullet's `decay_weight` payload field
+    /// (active bullets whose weight was recomputed); `archive_ids` deletes the
+    /// bullets that decayed below the archive threshold.
+    ///
+    /// Bullet UUIDs (as surfaced by `get_all`) come from the payload `id`
+    /// field, which is NOT the vector store's internal record id. A single
+    /// `list` snapshot is taken to resolve each bullet UUID to its record id
+    /// (mirroring the fallback in `apply_verification_patch`) so the rewrite /
+    /// delete target the correct rows on every backend. Missing bullets are
+    /// skipped silently. Returns `(updated, archived)` counts of rows actually
+    /// touched.
+    pub async fn persist_decay_sweep(
+        &self,
+        weight_updates: &[(Uuid, f64)],
+        archive_ids: &[Uuid],
+    ) -> Result<(usize, usize)> {
+        if weight_updates.is_empty() && archive_ids.is_empty() {
+            return Ok((0, 0));
+        }
+        self.ensure_collection().await?;
+        let col = self.collection_name();
+
+        // Build a UUID -> record-id index from one snapshot of the collection.
+        let records = self.vector_store.list(col, None, None).await?;
+        let mut index: HashMap<Uuid, String> = HashMap::with_capacity(records.len());
+        for r in &records {
+            // Prefer the payload "id" (the bullet UUID); fall back to the
+            // record id when the payload omits it.
+            let key = r
+                .payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<Uuid>().ok())
+                .or_else(|| r.id.parse::<Uuid>().ok());
+            if let Some(uuid) = key {
+                index.insert(uuid, r.id.clone());
+            }
+        }
+        // Keep payloads addressable by record id for in-place weight edits.
+        let mut by_record: HashMap<String, Payload> = records
+            .into_iter()
+            .map(|r| (r.id, r.payload))
+            .collect();
+
+        // 1. Rewrite decay_weight for active bullets.
+        let mut updated = 0usize;
+        for (uuid, new_weight) in weight_updates {
+            let Some(record_id) = index.get(uuid) else {
+                continue;
+            };
+            let Some(payload) = by_record.get_mut(record_id) else {
+                continue;
+            };
+            let weight_value = serde_json::Number::from_f64(*new_weight)
+                .map(Value::Number)
+                .unwrap_or(Value::Null);
+            payload.insert("decay_weight".to_string(), weight_value);
+            // Payload-only rewrite — content / embedding are untouched.
+            self.vector_store
+                .update(col, record_id, None, Some(&*payload))
+                .await?;
+            updated += 1;
+        }
+
+        // 2. Delete archived bullets by their resolved record ids.
+        let archive_record_ids: Vec<String> = archive_ids
+            .iter()
+            .filter_map(|uuid| index.get(uuid).cloned())
+            .collect();
+        let archived = archive_record_ids.len();
+        if !archive_record_ids.is_empty() {
+            self.vector_store.delete(col, &archive_record_ids).await?;
+        }
+
+        Ok((updated, archived))
+    }
+
+    /// Durably apply a batch of metadata patches to existing bullets.
+    ///
+    /// Mirrors [`persist_decay_sweep`](Self::persist_decay_sweep) exactly: one
+    /// `list` snapshot resolves each bullet UUID (payload `id`, falling back to
+    /// the record id) to its vector-store record id, then each patch rewrites
+    /// only the patched keys on the WHOLE existing payload (all other fields
+    /// preserved) and writes it back keyed by the resolved record id.
+    ///
+    /// This is the durable backing for the consolidate executor's
+    /// `update_metadata` callback — it persists knowledge-evolution provenance
+    /// (sources, supersede markers, conflict markers) that a delete alone would
+    /// lose. Missing bullets are skipped silently. Returns the number of rows
+    /// actually patched.
+    pub async fn persist_metadata_patch(
+        &self,
+        updates: &[(Uuid, MetadataPatchEntry)],
+    ) -> Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        self.ensure_collection().await?;
+        let col = self.collection_name();
+
+        // Build a UUID -> record-id index from one snapshot of the collection.
+        let records = self.vector_store.list(col, None, None).await?;
+        let mut index: HashMap<Uuid, String> = HashMap::with_capacity(records.len());
+        for r in &records {
+            let key = r
+                .payload
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<Uuid>().ok())
+                .or_else(|| r.id.parse::<Uuid>().ok());
+            if let Some(uuid) = key {
+                index.insert(uuid, r.id.clone());
+            }
+        }
+        // Keep payloads addressable by record id for in-place metadata edits.
+        let mut by_record: HashMap<String, Payload> = records
+            .into_iter()
+            .map(|r| (r.id, r.payload))
+            .collect();
+
+        let mut patched = 0usize;
+        for (uuid, patch) in updates {
+            let Some(record_id) = index.get(uuid) else {
+                continue;
+            };
+            let Some(payload) = by_record.get_mut(record_id) else {
+                continue;
+            };
+
+            // Apply each non-None patch field as a payload key write. Only the
+            // patched keys change; every other field in `payload` is preserved.
+            if let Some(sources) = &patch.sources {
+                payload.insert(
+                    "sources".to_string(),
+                    serde_json::to_value(sources).unwrap_or(Value::Array(Vec::new())),
+                );
+            }
+            if let Some(ids) = &patch.supersedes {
+                payload.insert(
+                    "supersedes".to_string(),
+                    serde_json::to_value(
+                        ids.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
+                    )
+                    .unwrap_or(Value::Array(Vec::new())),
+                );
+            }
+            if let Some(id) = &patch.superseded_by {
+                payload.insert(
+                    "superseded_by".to_string(),
+                    Value::String(id.to_string()),
+                );
+            }
+            if let Some(ids) = &patch.conflict_with {
+                payload.insert(
+                    "conflict_with".to_string(),
+                    serde_json::to_value(
+                        ids.iter().map(|u| u.to_string()).collect::<Vec<_>>(),
+                    )
+                    .unwrap_or(Value::Array(Vec::new())),
+                );
+            }
+            if let Some(blob) = &patch.conflict_resolution_json {
+                payload.insert("conflict_resolution".to_string(), blob.clone());
+            }
+            if let Some(ts) = &patch.updated_at {
+                payload.insert(
+                    "updated_at".to_string(),
+                    Value::String(ts.to_rfc3339()),
+                );
+            }
+
+            // Payload-only rewrite — content / embedding are untouched.
+            self.vector_store
+                .update(col, record_id, None, Some(&*payload))
+                .await?;
+            patched += 1;
+        }
+
+        Ok(patched)
     }
 
     // -----------------------------------------------------------------------
@@ -924,6 +1702,61 @@ impl MemoryCrudEngine {
         self.vector_store.delete(col, &ids).await?;
 
         Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 7b. erase_user — Right-to-Erasure (GDPR Art. 17)
+    // -----------------------------------------------------------------------
+
+    /// Completely erase a single user's data across all owned stores.
+    ///
+    /// Unlike [`delete_all`], which removes vector rows but leaves the user's
+    /// prior history (ADD/UPDATE rows still hold the original plaintext, and the
+    /// DELETE rows it writes even re-record the deleted content), `erase_user`
+    /// purges the history too and records only a content-free, UUID-only audit
+    /// row per erased memory. This is the primitive a deletion request maps to.
+    ///
+    /// Returns the number of memories erased.
+    pub async fn erase_user(&self, user_id: &str) -> Result<usize> {
+        self.ensure_collection().await?;
+
+        let filter = build_scope_filter(Some(user_id), None, None);
+        let col = self.collection_name();
+        let records = self.vector_store.list(col, filter.as_ref(), None).await?;
+
+        let ids: Vec<String> = records.iter().map(|r| r.id.clone()).collect();
+
+        // 1. Drop the bullets from the vector store.
+        if !ids.is_empty() {
+            self.vector_store.delete(col, &ids).await?;
+        }
+
+        // 2. Purge history for those memories (by id AND by actor) so no
+        //    plaintext content survives, then leave a content-free audit trail.
+        #[cfg(feature = "history-sqlite")]
+        if let Some(ref history) = self.history {
+            history.delete_for_memory_ids(&ids).await?;
+            history.delete_for_actor(user_id).await?;
+
+            let now = Utc::now().to_rfc3339();
+            for id in &ids {
+                let record = HistoryRecord {
+                    id: None,
+                    memory_id: id.clone(),
+                    old_memory: None, // UUID-only audit row: never re-record content
+                    new_memory: None,
+                    event: HistoryEvent::Delete,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    is_deleted: true,
+                    actor_id: None, // UUID-only audit row: retain no identifier
+                    role: None,
+                };
+                history.add_history(record).await?;
+            }
+        }
+
+        Ok(ids.len())
     }
 
     // -----------------------------------------------------------------------
@@ -1195,6 +2028,15 @@ pub fn bullet_to_payload(bullet: &BulletMetadata) -> Payload {
         serde_json::to_value(&bullet.anchors).unwrap_or(Value::Array(Vec::new())),
     );
 
+    // Provenance sources persisted so the consolidate executor's source-merge
+    // enrichment (and the original add_with_anchors round-trip) survives a
+    // reopen. Emits `[]` for the empty case for parity with the HashMap payload
+    // contract.
+    payload.insert(
+        "sources".to_string(),
+        serde_json::to_value(&bullet.sources).unwrap_or(Value::Array(Vec::new())),
+    );
+
     // STORY-R105 — also persist verification state on initial write so the
     // verify CLI's read-modify-write round-trip is complete. ``None`` values
     // are skipped to keep the payload minimal for fresh, never-verified rows.
@@ -1257,7 +2099,8 @@ pub fn payload_to_bullet(
         }
     }
     if let Some(Value::Number(n)) = payload.get("instructivity_score") {
-        bullet.instructivity_score = n.as_u64().unwrap_or(0) as u8;
+        // Saturating narrow to u8 — avoid silent wraparound on out-of-range payloads.
+        bullet.instructivity_score = u8::try_from(n.as_u64().unwrap_or(0)).unwrap_or(u8::MAX);
     }
     if let Some(Value::Number(n)) = payload.get("recall_count") {
         bullet.recall_count = n.as_u64().unwrap_or(0) as u32;
@@ -1304,7 +2147,8 @@ pub fn payload_to_bullet(
         }
     }
     if let Some(Value::Number(n)) = payload.get("schema_version") {
-        bullet.schema_version = n.as_u64().unwrap_or(1) as u8;
+        // Saturating narrow to u8 — avoid silent wraparound on out-of-range payloads.
+        bullet.schema_version = u8::try_from(n.as_u64().unwrap_or(1)).unwrap_or(u8::MAX);
     }
     if let Some(v) = payload.get("incompatible_tags") {
         if let Ok(tags) = serde_json::from_value::<Vec<String>>(v.clone()) {
@@ -1341,6 +2185,17 @@ pub fn payload_to_bullet(
     if let Some(v) = payload.get("anchors") {
         if let Ok(anchors) = serde_json::from_value::<Vec<Anchor>>(v.clone()) {
             bullet.anchors = anchors;
+        }
+    }
+
+    // Rehydrate provenance sources. Missing / unparseable entries degrade
+    // silently to an empty vec so legacy rows (pre-sources persistence) load
+    // cleanly. The supersedes / superseded_by / conflict_with payload keys are
+    // executor-only (no BulletMetadata field) and intentionally not mapped
+    // back here.
+    if let Some(v) = payload.get("sources") {
+        if let Ok(sources) = serde_json::from_value::<Vec<SourceRef>>(v.clone()) {
+            bullet.sources = sources;
         }
     }
 
@@ -2037,6 +2892,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_policy_demote_resorts_so_stale_rows_sink() {
+        // Re-sort parity with Python `RetrievalPipeline._apply_stale_policy`:
+        // after demotion the candidate list must be re-ordered by descending
+        // score so demoted (stale/unverifiable) rows sink below un-demoted
+        // ones. We drive `apply_verification_policy` directly with crafted
+        // scores because the search() path's MockVectorStore ties every row at
+        // 1.0, which would hide any ordering bug.
+        use crate::traits::vector_store::VectorSearchResult;
+
+        let mock = Arc::new(MockVerifier::new());
+        let verifier_dyn: Arc<dyn Verifier> = mock.clone();
+        let cfg = VerificationConfig {
+            policy: VerificationPolicy::Demote,
+            stale_trust_score: 0.3,
+            unverifiable_trust_score: 0.5,
+            ..Default::default()
+        };
+        let engine = make_engine_with_policy(verifier_dyn, cfg);
+
+        let row = |id: &str, score: f64| VectorSearchResult {
+            id: id.to_string(),
+            score,
+            payload: HashMap::new(),
+        };
+        let outcome = |status: VerifiedStatus| {
+            Some(VerificationOutcome {
+                verified_status: status,
+                trust_score: None,
+                verified_at: Utc::now(),
+            })
+        };
+
+        // 'a' starts highest (0.9) but is stale: 0.9 * 0.3 = 0.27 -> sinks last.
+        let mut raw = vec![
+            row("a", 0.9),
+            row("b", 0.8),
+            row("c", 0.7),
+        ];
+        let outcomes = vec![
+            outcome(VerifiedStatus::Stale),
+            outcome(VerifiedStatus::Verified),
+            outcome(VerifiedStatus::Verified),
+        ];
+
+        let (sorted_outcomes, dropped) =
+            engine.apply_verification_policy(&mut raw, outcomes);
+
+        assert_eq!(dropped, 0);
+        // Re-sorted descending: verified rows first, demoted stale row last.
+        assert_eq!(
+            raw.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["b", "c", "a"],
+        );
+        // Scores are monotonically non-increasing after the re-sort.
+        assert!(raw.windows(2).all(|w| w[0].score >= w[1].score));
+        // Outcomes vector stays positionally aligned with raw_results: the
+        // stale outcome must now sit in the last slot alongside row 'a'.
+        assert_eq!(
+            sorted_outcomes.last().unwrap().as_ref().unwrap().verified_status,
+            VerifiedStatus::Stale,
+        );
+    }
+
+    #[tokio::test]
     async fn test_policy_dispatch_skipped_when_verifier_off() {
         // No verifier → policy dispatch is a no-op even when policy=Drop is
         // set. Every bullet stays, dropped_stale_count is 0, the trust fields
@@ -2067,6 +2986,94 @@ mod tests {
         for r in &results {
             assert!(r.verified_status.is_none());
             assert!(r.trust_score.is_none());
+            assert_eq!(r.dropped_stale_count, 0);
+        }
+    }
+
+    /// Verifier that records how many times its `verify*` methods are called.
+    /// Used to prove the engine NEVER touches the verifier when the
+    /// `verification.enabled` master switch is off.
+    struct CountingVerifier {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Verifier for CountingVerifier {
+        async fn verify(
+            &self,
+            _bullet: &BulletMetadata,
+        ) -> crate::error::Result<VerificationOutcome> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(VerificationOutcome {
+                verified_status: VerifiedStatus::Verified,
+                trust_score: Some(1.0),
+                verified_at: Utc::now(),
+            })
+        }
+
+        async fn verify_many(
+            &self,
+            bullets: &[BulletMetadata],
+        ) -> crate::error::Result<Vec<VerificationOutcome>> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(bullets
+                .iter()
+                .map(|_| VerificationOutcome {
+                    verified_status: VerifiedStatus::Verified,
+                    trust_score: Some(1.0),
+                    verified_at: Utc::now(),
+                })
+                .collect())
+        }
+
+        fn name(&self) -> &str {
+            "counting"
+        }
+    }
+
+    #[tokio::test]
+    async fn test_verification_disabled_master_switch_bypasses_verifier() {
+        // P1 regression — with a Verifier wired but `verification.enabled =
+        // false`, the engine must NOT invoke the verifier and must NOT perform
+        // any verification tagging / write-back. Trust fields stay None, the
+        // result shape matches the verifier-off baseline.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let verifier_dyn: Arc<dyn Verifier> = Arc::new(CountingVerifier {
+            calls: calls.clone(),
+        });
+        let cfg = VerificationConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let engine = make_engine_with_policy(verifier_dyn, cfg);
+
+        // Anchored bullets would otherwise produce non-None trust outcomes.
+        let _ = add_anchored_bullet(&engine, "alpha").await;
+        let _ = add_anchored_bullet(&engine, "beta").await;
+
+        let results = engine.search("alpha", Some(10), None, None, None).await.unwrap();
+
+        // The verifier was never asked to do any work.
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "verifier must not be invoked when verification.enabled = false"
+        );
+        // No verification write-back / tagging happened: trust fields are None.
+        assert_eq!(results.len(), 2, "disabled switch keeps every candidate");
+        for r in &results {
+            assert!(
+                r.verified_status.is_none(),
+                "verified_status must stay None when verification is disabled"
+            );
+            assert!(
+                r.trust_score.is_none(),
+                "trust_score must stay None when verification is disabled"
+            );
             assert_eq!(r.dropped_stale_count, 0);
         }
     }
@@ -2354,6 +3361,48 @@ mod tests {
         assert_eq!(history[1].new_memory.as_deref(), Some("updated content"));
         assert_eq!(history[2].old_memory.as_deref(), Some("updated content"));
         assert!(history[2].new_memory.is_none());
+    }
+
+    #[cfg(feature = "history-sqlite")]
+    #[tokio::test]
+    async fn test_erase_user_purges_vector_and_history() {
+        let (engine, _dir) = make_engine_with_history(true, false);
+
+        // user1 has a bullet that is later updated (history accumulates content).
+        let r1 = engine
+            .add("alice secret", Some("user1"), None, None, None, false)
+            .await
+            .unwrap();
+        let id1 = r1.results[0].id.clone();
+        engine.update(&id1, "alice updated secret").await.unwrap();
+
+        // user2 is an unrelated subject that must survive the erasure.
+        engine
+            .add("bob data", Some("user2"), None, None, None, false)
+            .await
+            .unwrap();
+
+        let erased = engine.erase_user("user1").await.unwrap();
+        assert_eq!(erased, 1);
+
+        // user1's vectors are gone; user2's remain.
+        let u1 = engine
+            .get_all(Some("user1"), None, None, None)
+            .await
+            .unwrap();
+        assert!(u1.is_empty());
+        let u2 = engine
+            .get_all(Some("user2"), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(u2.len(), 1);
+
+        // user1's history retains no plaintext — only a content-free audit row.
+        let hist = engine.history(&id1).await.unwrap();
+        assert_eq!(hist.len(), 1);
+        assert!(matches!(hist[0].event, MemoryEvent::Delete));
+        assert!(hist[0].old_memory.is_none());
+        assert!(hist[0].new_memory.is_none());
     }
 
     // -----------------------------------------------------------------------
@@ -2708,5 +3757,334 @@ mod tests {
 
         // Delete has no return event in current API, but verify it doesn't error
         engine.delete(id).await.unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // ACE pipeline wiring tests (P0-1, P0-3, P0-4, P0-5)
+    // -----------------------------------------------------------------------
+
+    use crate::traits::pipeline::{
+        IngestOutcome, IngestPipeline, MergeInstruction, RankOptions, RankedBullet,
+        RecallSnapshot, RecallUpdate, SearchPipeline,
+    };
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Configurable ingest pipeline mock.
+    struct MockIngestPipeline {
+        to_add: Vec<BulletMetadata>,
+        to_merge: Vec<MergeInstruction>,
+        raw_fallback: Option<String>,
+        fail: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl MockIngestPipeline {
+        fn new() -> Self {
+            Self {
+                to_add: Vec::new(),
+                to_merge: Vec::new(),
+                raw_fallback: None,
+                fail: false,
+                calls: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl IngestPipeline for MockIngestPipeline {
+        async fn process(
+            &self,
+            _content: &str,
+            _existing: &[BulletMetadata],
+            _scope: &Scope,
+        ) -> Result<IngestOutcome> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err(MemoryError::PipelineError {
+                    message: "sanitizer failed".into(),
+                });
+            }
+            Ok(IngestOutcome {
+                to_add: self.to_add.clone(),
+                to_merge: self.to_merge.clone(),
+                skipped: 0,
+                raw_fallback: self.raw_fallback.clone(),
+            })
+        }
+    }
+
+    /// Search pipeline mock: ranks candidates in reverse input order and
+    /// optionally emits a +1 recall update for every returned bullet.
+    struct MockSearchPipeline {
+        reinforce_returned: bool,
+    }
+
+    impl SearchPipeline for MockSearchPipeline {
+        fn rank(
+            &self,
+            _query: &str,
+            _query_embedding: Option<&[f32]>,
+            candidates: &[BulletMetadata],
+            opts: &RankOptions,
+        ) -> Vec<RankedBullet> {
+            // Reverse order so tests can detect that ranking ran.
+            let mut out: Vec<RankedBullet> = candidates
+                .iter()
+                .rev()
+                .map(|b| RankedBullet {
+                    id: b.id,
+                    score: 0.9,
+                    token_count: 1,
+                })
+                .collect();
+            out.truncate(opts.limit);
+            out
+        }
+
+        fn reinforce(&self, recalled: &[RecallSnapshot]) -> Vec<RecallUpdate> {
+            if !self.reinforce_returned {
+                return Vec::new();
+            }
+            recalled
+                .iter()
+                .map(|s| RecallUpdate {
+                    id: s.id,
+                    recall_count: s.recall_count + 1,
+                    decay_weight: s.decay_weight + 0.5,
+                    last_recall: Utc::now(),
+                })
+                .collect()
+        }
+    }
+
+    fn engine_with_pipelines(
+        ingest: Option<Arc<dyn IngestPipeline>>,
+        search: Option<Arc<dyn SearchPipeline>>,
+    ) -> MemoryCrudEngine {
+        let mut engine = make_engine(true, false);
+        engine.set_pipelines(ingest, search);
+        engine
+    }
+
+    #[tokio::test]
+    async fn test_add_fail_closed_on_pipeline_error() {
+        let mut p = MockIngestPipeline::new();
+        p.fail = true;
+        let engine = engine_with_pipelines(Some(Arc::new(p)), None);
+
+        let res = engine
+            .add_with_options("secret content", AddOptions::default())
+            .await;
+        assert!(res.is_err(), "pipeline Err must fail the add");
+
+        // Nothing persisted.
+        let all = engine.get_all(None, None, None, None).await.unwrap();
+        assert!(all.is_empty(), "fail-closed: store must be empty");
+    }
+
+    #[tokio::test]
+    async fn test_add_ace_path_persists_pipeline_bullets() {
+        let mut p = MockIngestPipeline::new();
+        let mut b1 = BulletMetadata::new("rule one".to_string());
+        b1.scope = Scope::Project("demo".to_string());
+        let mut b2 = BulletMetadata::new("rule two".to_string());
+        b2.scope = Scope::Project("demo".to_string());
+        p.to_add = vec![b1, b2];
+        let engine = engine_with_pipelines(Some(Arc::new(p)), None);
+
+        let opts = AddOptions {
+            user_id: Some("u1".to_string()),
+            scope: Scope::Project("demo".to_string()),
+            ..AddOptions::default()
+        };
+        let result = engine.add_with_options("raw input", opts).await.unwrap();
+        assert_eq!(result.results.len(), 2);
+        assert!(result
+            .results
+            .iter()
+            .all(|r| matches!(r.event, MemoryEvent::Add)));
+
+        let all = engine.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(all.len(), 2);
+        for b in &all {
+            assert_eq!(b.scope, Scope::Project("demo".to_string()));
+            assert_eq!(b.user_id.as_deref(), Some("u1"));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_add_ace_raw_fallback_persists_sanitized() {
+        let mut p = MockIngestPipeline::new();
+        p.raw_fallback = Some("clean".to_string());
+        let engine = engine_with_pipelines(Some(Arc::new(p)), None);
+
+        let result = engine
+            .add_with_options("raw with secrets", AddOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.results.len(), 1);
+        let all = engine.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].content, "clean");
+    }
+
+    #[tokio::test]
+    async fn test_add_with_anchors_bypasses_pipeline() {
+        let p = MockIngestPipeline::new();
+        let calls = Arc::clone(&p.calls);
+        let engine = engine_with_pipelines(Some(Arc::new(p)), None);
+
+        let anchor = Anchor::new(
+            "src/x.rs",
+            "fn x()".to_string(),
+            Anchor::compute_hash("fn x()"),
+            Utc::now(),
+        );
+        let result = engine
+            .add_with_anchors("direct", None, None, None, None, false, vec![anchor])
+            .await
+            .unwrap();
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "pipeline must not be called");
+
+        let all = engine.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].content, "direct");
+    }
+
+    #[tokio::test]
+    async fn test_add_with_options_sets_scope_direct_path() {
+        // No ingest pipeline ⇒ direct path; scope must be stamped.
+        let engine = make_engine(true, false);
+        let opts = AddOptions {
+            scope: Scope::Project("demo".to_string()),
+            ..AddOptions::default()
+        };
+        engine.add_with_options("a project memory", opts).await.unwrap();
+        let all = engine.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].scope, Scope::Project("demo".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_search_scope_union_returns_project_and_global() {
+        use crate::filter::scope_union_filter;
+        let engine = make_engine(true, false);
+        engine
+            .add_with_options(
+                "demo memory",
+                AddOptions {
+                    scope: Scope::Project("demo".to_string()),
+                    ..AddOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        engine
+            .add_with_options("global memory", AddOptions::default())
+            .await
+            .unwrap();
+        engine
+            .add_with_options(
+                "other memory",
+                AddOptions {
+                    scope: Scope::Project("other".to_string()),
+                    ..AddOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let filter = scope_union_filter(&Scope::Project("demo".to_string()));
+        let results = engine
+            .search("memory", Some(10), Some(&filter), None, None)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2, "expected demo + global only");
+        for r in &results {
+            assert!(r.memory == "demo memory" || r.memory == "global memory");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_search_routes_through_search_pipeline() {
+        let engine = engine_with_pipelines(
+            None,
+            Some(Arc::new(MockSearchPipeline {
+                reinforce_returned: false,
+            })),
+        );
+        engine.add("alpha", None, None, None, None, false).await.unwrap();
+        engine.add("beta", None, None, None, None, false).await.unwrap();
+        engine.add("gamma", None, None, None, None, false).await.unwrap();
+
+        let results = engine.search("x", Some(10), None, None, None).await.unwrap();
+        assert_eq!(results.len(), 3);
+        // Mock reverses candidate order; assert pipeline scoring ran (all 0.9).
+        for r in &results {
+            assert!((r.score - 0.9).abs() < 1e-9);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_recall_count_increments_and_persists() {
+        let engine = engine_with_pipelines(
+            None,
+            Some(Arc::new(MockSearchPipeline {
+                reinforce_returned: true,
+            })),
+        );
+        engine.add("alpha", None, None, None, None, false).await.unwrap();
+        engine.add("beta", None, None, None, None, false).await.unwrap();
+
+        let results = engine.search("x", Some(10), None, None, None).await.unwrap();
+        assert_eq!(results.len(), 2);
+        engine.flush_recall_writebacks().await;
+
+        let all = engine.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(all.len(), 2);
+        for b in &all {
+            assert_eq!(b.recall_count, 1, "recall_count should be incremented");
+            assert!(b.last_recall.is_some());
+            assert!((b.decay_weight - 1.5).abs() < 1e-9, "decay_weight recomputed");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reinforce_empty_no_writeback() {
+        let engine = engine_with_pipelines(
+            None,
+            Some(Arc::new(MockSearchPipeline {
+                reinforce_returned: false,
+            })),
+        );
+        engine.add("alpha", None, None, None, None, false).await.unwrap();
+        let _ = engine.search("x", Some(10), None, None, None).await.unwrap();
+        engine.flush_recall_writebacks().await;
+
+        let all = engine.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].recall_count, 0, "no boost ⇒ unchanged");
+        assert!(all[0].last_recall.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_search_no_embedder_with_pipeline_ranks_keyword() {
+        let mut engine = make_engine(false, false); // no embedder
+        engine.set_pipelines(
+            None,
+            Some(Arc::new(MockSearchPipeline {
+                reinforce_returned: false,
+            })),
+        );
+        engine.add("alpha", None, None, None, None, false).await.unwrap();
+        engine.add("beta", None, None, None, None, false).await.unwrap();
+
+        let results = engine.search("x", Some(10), None, None, None).await.unwrap();
+        assert_eq!(results.len(), 2, "degraded-mode list path ranks listed rows");
+        for r in &results {
+            assert!((r.score - 0.9).abs() < 1e-9);
+        }
     }
 }

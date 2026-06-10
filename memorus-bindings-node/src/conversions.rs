@@ -125,6 +125,10 @@ fn parse_filter_expression(value: &Value) -> Option<FilterExpression> {
     if let Some(comp) = obj.get("Comparison") {
         let comp_obj = comp.as_object()?;
         let field = comp_obj.get("field")?.as_str()?.to_string();
+        // Reject injection-bearing field names at the untrusted boundary (fail-closed).
+        if !FilterExpression::is_safe_field_name(&field) {
+            return None;
+        }
         let op_str = comp_obj.get("op")?.as_str()?;
         let op = parse_compare_op(op_str)?;
         let value = comp_obj.get("value")?.clone();

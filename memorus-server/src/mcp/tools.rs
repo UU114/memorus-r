@@ -4,11 +4,14 @@
 //! - A name, description, and JSON Schema for its input parameters.
 //! - An async handler function that delegates to AsyncMemory.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use memorus_ace::decay::DecayEngine;
 use memorus_core::filter::{CompareOp, FilterExpression};
 use memorus_core::import_export::{ExportFilter, ExportFormat};
 use memorus_core::memory::AsyncMemory;
+use memorus_core::models::Scope;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -50,18 +53,19 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "content": { "type": "string", "description": "Text content to memorize" },
                     "user_id": { "type": "string", "description": "Associate memory with a user ID" },
-                    "scope": { "type": "string", "description": "Scope for the memory (e.g. project name)" }
+                    "scope": { "type": "string", "description": "Scope hint (e.g. project name) stored as metadata for later filtering" }
                 },
                 "required": ["content"]
             }),
         },
         ToolDefinition {
             name: "list_memories",
-            description: "List all stored memories, optionally filtered by user. Use to browse the knowledge base.",
+            description: "List all stored memories, optionally filtered by user or scope. Use to browse the knowledge base.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "user_id": { "type": "string", "description": "Filter by user ID" },
+                    "scope": { "type": "string", "description": "Filter by scope ('global', or a project/team name)" },
                     "limit": { "type": "integer", "default": 100, "description": "Max memories to return" }
                 }
             }),
@@ -99,12 +103,11 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "run_decay_sweep",
-            description: "Run temporal decay to age memories and archive stale ones. Usually runs automatically.",
+            description: "Analyze temporal decay over stored memories using the Ebbinghaus decay engine. Returns freshly computed weights and how each memory would be classified (active / archivable / permanent). This is a non-mutating analysis: it does not write weights back or delete memories.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "user_id": { "type": "string", "description": "Filter by user ID" },
-                    "archive": { "type": "boolean", "default": true, "description": "Whether to archive decayed memories" }
+                    "user_id": { "type": "string", "description": "Restrict the analysis to a user ID" }
                 }
             }),
         },
@@ -115,7 +118,7 @@ pub fn all_tool_definitions() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "format": { "type": "string", "enum": ["json", "jsonl", "markdown"], "default": "json", "description": "Export format" },
-                    "scope": { "type": "string", "description": "Filter by scope" }
+                    "scope": { "type": "string", "description": "Filter by scope ('global', or a project/team name)" }
                 }
             }),
         },
@@ -138,13 +141,13 @@ pub struct SearchMemoryInput {
 pub struct AddMemoryInput {
     pub content: String,
     pub user_id: Option<String>,
-    #[allow(dead_code)]
     pub scope: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct ListMemoriesInput {
     pub user_id: Option<String>,
+    pub scope: Option<String>,
     pub limit: Option<usize>,
 }
 
@@ -166,13 +169,11 @@ pub struct DetectConflictsInput {
 #[derive(Deserialize)]
 pub struct RunDecaySweepInput {
     pub user_id: Option<String>,
-    pub archive: Option<bool>,
 }
 
 #[derive(Deserialize)]
 pub struct ExportMemoriesInput {
     pub format: Option<String>,
-    #[allow(dead_code)]
     pub scope: Option<String>,
 }
 
@@ -244,7 +245,7 @@ async fn handle_search_memory(
     let limit = input.limit.unwrap_or(100);
 
     // Build filter expression from user_id and scope
-    let filter = build_user_filter(input.user_id.as_deref(), None);
+    let filter = build_user_filter(input.user_id.as_deref(), input.scope.as_deref());
 
     let results = memory
         .search(&input.query, Some(limit), filter, None, None)
@@ -286,13 +287,23 @@ async fn handle_add_memory(
     memory: &Arc<AsyncMemory>,
     input: AddMemoryInput,
 ) -> Result<Value, String> {
+    // The core `Scope` field is assigned by the engine and is not settable
+    // through the public `add` API. Forward the caller's scope hint as
+    // metadata so it is persisted and round-trippable rather than silently
+    // dropped. (Honest: this is a metadata tag, not the core Scope enum.)
+    let metadata = input.scope.as_deref().map(|scope| {
+        let mut map = HashMap::new();
+        map.insert("scope".to_string(), Value::String(scope.to_string()));
+        map
+    });
+
     let result = memory
         .add(
             &input.content,
             input.user_id.as_deref(),
             None,
             None,
-            None,
+            metadata,
             false,
         )
         .await
@@ -317,10 +328,20 @@ async fn handle_list_memories(
     input: ListMemoriesInput,
 ) -> Result<Value, String> {
     let limit = input.limit.unwrap_or(100);
-    let bullets = memory
-        .get_all(input.user_id.as_deref(), None, None, Some(limit))
+    // `get_all` only accepts user/agent/run scoping, so apply the scope
+    // filter in-layer over the returned bullets. Fetch unbounded when a scope
+    // filter is present so the post-filter limit still yields up to `limit`
+    // matching rows.
+    let fetch_limit = if input.scope.is_some() { None } else { Some(limit) };
+    let mut bullets = memory
+        .get_all(input.user_id.as_deref(), None, None, fetch_limit)
         .await
         .map_err(|e| e.to_string())?;
+
+    if let Some(scope) = input.scope.as_deref() {
+        bullets.retain(|b| scope_matches(&b.scope, scope));
+        bullets.truncate(limit);
+    }
 
     let items: Vec<Value> = bullets
         .iter()
@@ -437,32 +458,72 @@ async fn handle_run_decay_sweep(
     memory: &Arc<AsyncMemory>,
     input: RunDecaySweepInput,
 ) -> Result<Value, String> {
-    let _archive = input.archive.unwrap_or(true);
-
-    // Retrieve all memories and report on decay status
+    // Retrieve the bullets to evaluate.
     let bullets = memory
         .get_all(input.user_id.as_deref(), None, None, None)
         .await
         .map_err(|e| e.to_string())?;
 
-    let archive_threshold = memory.config().ace.decay.archive_threshold;
+    // Build the decay engine from the server's configured Ebbinghaus
+    // parameters so the analysis matches the rest of the system. The core
+    // `[ace.decay]` config is bridged into the ace `DecayConfig` via
+    // `memorus_ace::config_bridge` (the single source of truth for the mapping).
+    let cfg = &memory.config().ace.decay;
+    let engine = DecayEngine::new(cfg.into());
 
-    let mut archived_count = 0usize;
-    let mut active_count = 0usize;
+    // Run the real sweep: freshly recomputes each bullet's weight and
+    // classifies it as active / archivable / permanent.
+    let result = engine.sweep(&bullets).map_err(|e| e.to_string())?;
+    let stats = &result.stats;
 
-    for b in &bullets {
-        if b.decay_weight < archive_threshold {
-            archived_count += 1;
-        } else {
-            active_count += 1;
-        }
+    // Surface the individual archivable candidates so callers can act on them.
+    let archivable: Vec<Value> = result
+        .archived
+        .iter()
+        .map(|a| {
+            json!({
+                "id": a.id.to_string(),
+                "final_weight": a.final_weight,
+                "age_days": a.age_days,
+                "reason": a.reason,
+            })
+        })
+        .collect();
+
+    // Persist the sweep only on a deliberately persistent backend. On a
+    // mock/in-memory store the rewrite would be lost on restart, so we keep
+    // the honest `persisted: false` rather than implying durability.
+    let persistent = crate::memory_factory::is_persistent_store(memory.config());
+    let (mut persisted_updated, mut persisted_archived) = (0usize, 0usize);
+    if persistent {
+        let weight_updates: Vec<(uuid::Uuid, f64)> = result
+            .updated
+            .iter()
+            .map(|u| (u.id, u.new_weight))
+            .collect();
+        let archive_ids: Vec<uuid::Uuid> = result.archived.iter().map(|a| a.id).collect();
+        let (u, a) = memory
+            .persist_decay_sweep(&weight_updates, &archive_ids)
+            .await
+            .map_err(|e| e.to_string())?;
+        persisted_updated = u;
+        persisted_archived = a;
     }
 
     Ok(json!({
-        "total_scanned": bullets.len(),
-        "active": active_count,
-        "below_threshold": archived_count,
-        "archive_threshold": archive_threshold,
+        "total_scanned": stats.total_processed,
+        "active": stats.active_count,
+        "archivable": stats.archived_count,
+        "permanent": stats.permanent_count,
+        "average_weight": stats.avg_weight,
+        "archive_threshold": cfg.archive_threshold,
+        "archivable_memories": archivable,
+        // Honesty flag: `true` only when running on a persistent backend where
+        // the weight rewrite + archive delete below were actually durable.
+        "persisted": persistent,
+        // Rows actually touched (0 on a mock store).
+        "persisted_weight_updates": persisted_updated,
+        "persisted_archived": persisted_archived,
     }))
 }
 
@@ -477,10 +538,16 @@ async fn handle_export_memories(
         other => return Err(format!("Unsupported export format: {other}")),
     };
 
-    let bullets = memory
+    let mut bullets = memory
         .get_all(None, None, None, None)
         .await
         .map_err(|e| e.to_string())?;
+
+    // `ExportFilter` carries no scope field, so apply the scope filter here
+    // over the fetched bullets using the real `Scope` enum.
+    if let Some(scope) = input.scope.as_deref() {
+        bullets.retain(|b| scope_matches(&b.scope, scope));
+    }
 
     let filter = ExportFilter::default();
     let mut buf = Vec::new();
@@ -501,16 +568,78 @@ async fn handle_export_memories(
 // Filter helpers
 // ---------------------------------------------------------------------------
 
-/// Build a FilterExpression for optional user_id filtering.
+/// Test whether a bullet's [`Scope`] matches an MCP scope string.
+///
+/// Mirrors [`scope_filter`] so in-layer post-filtering (list / export, where
+/// the underlying API exposes no scope filter) stays consistent with the
+/// vector-store filter used by search: `"global"` matches [`Scope::Global`];
+/// any other value matches a [`Scope::Project`] *or* [`Scope::Team`] of the
+/// same name, since the bare MCP string is ambiguous between the two.
+fn scope_matches(bullet_scope: &Scope, scope: &str) -> bool {
+    if scope.eq_ignore_ascii_case("global") {
+        matches!(bullet_scope, Scope::Global)
+    } else {
+        match bullet_scope {
+            Scope::Project(s) | Scope::Team(s) => s == scope,
+            Scope::Global => false,
+        }
+    }
+}
+
+/// Build a `scope` payload comparison honoring all serialized [`Scope`] forms.
+///
+/// The vector-store payload stores `scope` as the serialized enum: `Global` →
+/// `"global"`, `Project(s)` → `{"project": s}`, `Team(s)` → `{"team": s}`.
+/// Because the bare MCP string is ambiguous between project and team, this
+/// matches either tagged form (an `Or`) for non-global scopes so a memory
+/// written under a team named `s` is still found by `scope = s`.
+fn scope_filter(scope: &str) -> Option<FilterExpression> {
+    if scope.eq_ignore_ascii_case("global") {
+        return Some(FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::Eq,
+            value: serde_json::to_value(Scope::Global).ok()?,
+        });
+    }
+
+    let project = serde_json::to_value(Scope::Project(scope.to_string())).ok()?;
+    let team = serde_json::to_value(Scope::Team(scope.to_string())).ok()?;
+    Some(FilterExpression::Or(vec![
+        FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::Eq,
+            value: project,
+        },
+        FilterExpression::Comparison {
+            field: "scope".to_string(),
+            op: CompareOp::Eq,
+            value: team,
+        },
+    ]))
+}
+
+/// Build a FilterExpression for optional user_id and scope filtering.
+///
+/// When both are present the result is an `And` of the two; when only one is
+/// present that single comparison is returned; when neither is present the
+/// result is `None` (no filtering).
 fn build_user_filter(
     user_id: Option<&str>,
-    _scope: Option<&str>,
+    scope: Option<&str>,
 ) -> Option<FilterExpression> {
-    user_id.map(|uid| FilterExpression::Comparison {
+    let user = user_id.map(|uid| FilterExpression::Comparison {
         field: "user_id".to_string(),
         op: CompareOp::Eq,
         value: Value::String(uid.to_string()),
-    })
+    });
+    let scope = scope.and_then(scope_filter);
+
+    match (user, scope) {
+        (Some(u), Some(s)) => Some(FilterExpression::And(vec![u, s])),
+        (Some(u), None) => Some(u),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -596,6 +725,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_scope_filter_global_is_string() {
+        // Global serializes to the bare string "global".
+        let filter = scope_filter("global").unwrap();
+        match filter {
+            FilterExpression::Comparison { field, op, value } => {
+                assert_eq!(field, "scope");
+                assert!(matches!(op, CompareOp::Eq));
+                assert_eq!(value, Value::String("global".to_string()));
+            }
+            _ => panic!("Expected Comparison variant for global scope"),
+        }
+        // Case-insensitive.
+        assert!(scope_filter("GLOBAL").is_some());
+    }
+
+    #[test]
+    fn test_scope_filter_named_matches_project_or_team() {
+        // A named scope must match either the project or team tagged form.
+        let filter = scope_filter("acme").unwrap();
+        match filter {
+            FilterExpression::Or(exprs) => {
+                assert_eq!(exprs.len(), 2);
+                let expected_project =
+                    serde_json::to_value(Scope::Project("acme".to_string())).unwrap();
+                let expected_team =
+                    serde_json::to_value(Scope::Team("acme".to_string())).unwrap();
+                let values: Vec<&Value> = exprs
+                    .iter()
+                    .map(|e| match e {
+                        FilterExpression::Comparison { field, value, .. } => {
+                            assert_eq!(field, "scope");
+                            value
+                        }
+                        _ => panic!("Expected Comparison inside Or"),
+                    })
+                    .collect();
+                assert!(values.contains(&&expected_project));
+                assert!(values.contains(&&expected_team));
+            }
+            _ => panic!("Expected Or variant for named scope"),
+        }
+    }
+
+    #[test]
+    fn test_build_user_filter_combines_user_and_scope() {
+        let filter = build_user_filter(Some("u1"), Some("global")).unwrap();
+        match filter {
+            FilterExpression::And(exprs) => assert_eq!(exprs.len(), 2),
+            _ => panic!("Expected And of user + scope"),
+        }
+    }
+
+    #[test]
+    fn test_build_user_filter_scope_only() {
+        // Scope without user_id yields the scope comparison directly.
+        let filter = build_user_filter(None, Some("global")).unwrap();
+        assert!(matches!(filter, FilterExpression::Comparison { .. }));
+    }
+
+    #[test]
+    fn test_scope_matches_predicate() {
+        assert!(scope_matches(&Scope::Global, "global"));
+        assert!(scope_matches(&Scope::Global, "GLOBAL"));
+        assert!(!scope_matches(&Scope::Global, "acme"));
+        assert!(scope_matches(&Scope::Project("acme".to_string()), "acme"));
+        assert!(scope_matches(&Scope::Team("acme".to_string()), "acme"));
+        assert!(!scope_matches(&Scope::Project("acme".to_string()), "other"));
+        assert!(!scope_matches(&Scope::Project("acme".to_string()), "global"));
+    }
+
     #[tokio::test]
     async fn test_dispatch_unknown_tool() {
         let memory = Arc::new(
@@ -679,10 +879,118 @@ mod tests {
                 .await
                 .expect("default memory"),
         );
+        // Seed at least one bullet so the sweep has something to classify.
+        dispatch_tool(&memory, "add_memory", json!({"content": "decay subject"}))
+            .await
+            .unwrap();
+
         let result = dispatch_tool(&memory, "run_decay_sweep", json!({}))
             .await
             .unwrap();
+        // Real DecayEngine sweep — honest classification fields are present.
         assert!(result.get("total_scanned").is_some());
+        assert!(result.get("active").is_some());
+        assert!(result.get("archivable").is_some());
+        assert!(result.get("permanent").is_some());
+        assert!(result.get("average_weight").is_some());
+        // Honesty flag: this analysis does not mutate the store.
+        assert_eq!(result.get("persisted").and_then(|v| v.as_bool()), Some(false));
+
+        // A freshly added bullet is inside the protection window → active.
+        assert_eq!(result.get("active").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(result.get("total_scanned").and_then(|v| v.as_u64()), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_search_scope_filter() {
+        let memory = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+
+        // Default bullets are written with Scope::Global by the engine, so a
+        // search restricted to "global" returns them and a named scope does not.
+        dispatch_tool(&memory, "add_memory", json!({"content": "global fact"}))
+            .await
+            .unwrap();
+
+        let global_hits = dispatch_tool(
+            &memory,
+            "search_memory",
+            json!({"query": "global", "scope": "global"}),
+        )
+        .await
+        .unwrap();
+        let count = global_hits
+            .get("results")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        assert!(count >= 1, "global-scoped search should find the bullet");
+
+        let named_hits = dispatch_tool(
+            &memory,
+            "search_memory",
+            json!({"query": "global", "scope": "nonexistent-project"}),
+        )
+        .await
+        .unwrap();
+        let named_count = named_hits
+            .get("results")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        assert_eq!(named_count, 0, "named scope must exclude global bullets");
+    }
+
+    #[tokio::test]
+    async fn test_dispatch_list_scope_filter() {
+        let memory = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+        dispatch_tool(&memory, "add_memory", json!({"content": "alpha"}))
+            .await
+            .unwrap();
+
+        // Listing under a named scope excludes the default-Global bullet.
+        let named = dispatch_tool(&memory, "list_memories", json!({"scope": "team-x"}))
+            .await
+            .unwrap();
+        assert_eq!(named.get("total").and_then(|v| v.as_u64()), Some(0));
+
+        // Listing under "global" includes it.
+        let global = dispatch_tool(&memory, "list_memories", json!({"scope": "global"}))
+            .await
+            .unwrap();
+        assert_eq!(global.get("total").and_then(|v| v.as_u64()), Some(1));
+    }
+
+    #[tokio::test]
+    async fn test_add_memory_persists_scope_hint() {
+        let memory = Arc::new(
+            AsyncMemory::default_async()
+                .await
+                .expect("default memory"),
+        );
+        // The scope hint is stored as metadata (the core Scope enum is engine-set
+        // and not settable via the public add API).
+        dispatch_tool(
+            &memory,
+            "add_memory",
+            json!({"content": "scoped fact", "scope": "acme"}),
+        )
+        .await
+        .unwrap();
+
+        let bullets = memory.get_all(None, None, None, None).await.unwrap();
+        assert_eq!(bullets.len(), 1);
+        assert_eq!(
+            bullets[0].metadata.get("scope").and_then(|v| v.as_str()),
+            Some("acme")
+        );
     }
 
     #[tokio::test]

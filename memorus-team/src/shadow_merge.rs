@@ -9,7 +9,8 @@ use std::collections::HashSet;
 use memorus_core::models::bullet::BulletMetadata;
 
 use crate::multi_pool::BackendResults;
-use crate::storage_backend::TeamSearchResult;
+use crate::storage_backend::{MandatorySource, TeamSearchResult};
+use crate::types::Enforcement;
 
 /// Configuration for Shadow Merge scoring.
 #[derive(Debug, Clone)]
@@ -96,10 +97,15 @@ pub fn shadow_merge(
                 continue; // Local wins, skip conflicting team bullet
             }
 
-            // Check if mandatory (by looking at metadata enforcement field)
-            let is_mandatory = is_enforcement_mandatory(&r.bullet);
+            // TRUST GATE: honor a bullet as Mandatory ONLY when its TYPED
+            // enforcement is Mandatory AND its provenance is trusted
+            // (LocalAuthored or HMAC-Verified). Never re-derive from the
+            // freeform metadata map. An untrusted (Synced/External) Mandatory
+            // bullet is DEMOTED to advisory — not dropped — so it sinks by score.
+            let honored_mandatory =
+                r.enforcement == Enforcement::Mandatory && is_trusted_source(r.source);
 
-            if is_mandatory {
+            if honored_mandatory {
                 mandatory.push(MergedResult {
                     bullet: r.bullet.clone(),
                     effective_score: f64::MAX,
@@ -107,6 +113,14 @@ pub fn shadow_merge(
                     is_mandatory: true,
                 });
             } else {
+                if r.enforcement == Enforcement::Mandatory {
+                    tracing::warn!(
+                        hash = %r.bullet.hash,
+                        source = ?r.source,
+                        backend = %backend.backend_name,
+                        "demoting untrusted mandatory team bullet to advisory"
+                    );
+                }
                 let effective_score = r.score * r.bullet.decay_weight * config.team_boost;
                 merged.push(MergedResult {
                     bullet: r.bullet.clone(),
@@ -143,16 +157,20 @@ fn has_tag_conflict(team_bullet: &BulletMetadata, local_tags: &HashSet<String>) 
     false
 }
 
-/// Check if a bullet has mandatory enforcement.
-/// Since we receive BulletMetadata (not TeamBullet), check the metadata map
-/// for an "enforcement" key with value "Mandatory".
-fn is_enforcement_mandatory(bullet: &BulletMetadata) -> bool {
-    if let Some(enforcement) = bullet.metadata.get("enforcement") {
-        if let Some(s) = enforcement.as_str() {
-            return s == "Mandatory";
-        }
-    }
-    false
+/// Whether a provenance is trusted to carry honored Mandatory enforcement.
+///
+/// `LocalAuthored` (authored locally, never transited the network) and
+/// `Verified` (HMAC-verified) are trusted. `Synced` and `External` are NOT:
+/// their Mandatory enforcement is demoted to advisory until a per-bullet HMAC
+/// upgrades them to `Verified` (transport milestone). This is fail-closed: the
+/// `trust_git_fallback` opt-in is intentionally inert until per-bullet
+/// signature verification is wired, so a bare config flag can never blanket-
+/// promote unsigned git/synced content.
+fn is_trusted_source(source: MandatorySource) -> bool {
+    matches!(
+        source,
+        MandatorySource::LocalAuthored | MandatorySource::Verified
+    )
 }
 
 #[cfg(test)]
@@ -162,24 +180,21 @@ mod tests {
 
     /// Helper: create a TeamSearchResult with content, score, and default decay_weight=1.0.
     fn make_result(content: &str, score: f64) -> TeamSearchResult {
-        TeamSearchResult {
-            bullet: BulletMetadata::new(content.to_string()),
-            score,
-        }
+        TeamSearchResult::new(BulletMetadata::new(content.to_string()), score)
     }
 
     /// Helper: create a TeamSearchResult with explicit hash (for dedup tests).
     fn make_result_with_hash(content: &str, hash: &str, score: f64) -> TeamSearchResult {
         let mut bullet = BulletMetadata::new(content.to_string());
         bullet.hash = hash.to_string();
-        TeamSearchResult { bullet, score }
+        TeamSearchResult::new(bullet, score)
     }
 
     /// Helper: create a TeamSearchResult with tags.
     fn make_result_with_tags(content: &str, score: f64, tags: Vec<&str>) -> TeamSearchResult {
         let mut bullet = BulletMetadata::new(content.to_string());
         bullet.tags = tags.into_iter().map(|s| s.to_string()).collect();
-        TeamSearchResult { bullet, score }
+        TeamSearchResult::new(bullet, score)
     }
 
     /// Helper: create a TeamSearchResult with incompatible_tags.
@@ -190,23 +205,39 @@ mod tests {
     ) -> TeamSearchResult {
         let mut bullet = BulletMetadata::new(content.to_string());
         bullet.incompatible_tags = incompatible.into_iter().map(|s| s.to_string()).collect();
-        TeamSearchResult { bullet, score }
+        TeamSearchResult::new(bullet, score)
     }
 
-    /// Helper: create a mandatory TeamSearchResult.
+    /// Helper: create a trusted (locally authored) mandatory TeamSearchResult.
     fn make_mandatory_result(content: &str, score: f64) -> TeamSearchResult {
-        let mut bullet = BulletMetadata::new(content.to_string());
-        bullet
-            .metadata
-            .insert("enforcement".to_string(), serde_json::json!("Mandatory"));
-        TeamSearchResult { bullet, score }
+        TeamSearchResult::with_provenance(
+            BulletMetadata::new(content.to_string()),
+            score,
+            Enforcement::Mandatory,
+            MandatorySource::LocalAuthored,
+        )
+    }
+
+    /// Helper: create an UNTRUSTED mandatory result with a given provenance
+    /// (Synced/External) — used to assert demotion.
+    fn make_untrusted_mandatory(
+        content: &str,
+        score: f64,
+        source: MandatorySource,
+    ) -> TeamSearchResult {
+        TeamSearchResult::with_provenance(
+            BulletMetadata::new(content.to_string()),
+            score,
+            Enforcement::Mandatory,
+            source,
+        )
     }
 
     /// Helper: create a TeamSearchResult with custom decay_weight.
     fn make_result_with_decay(content: &str, score: f64, decay: f64) -> TeamSearchResult {
         let mut bullet = BulletMetadata::new(content.to_string());
         bullet.decay_weight = decay;
-        TeamSearchResult { bullet, score }
+        TeamSearchResult::new(bullet, score)
     }
 
     // --- Test 1: Pure local results (no team) ---
@@ -418,6 +449,56 @@ mod tests {
         let config = ShadowMergeConfig::default();
         assert!((config.local_boost - 1.5).abs() < f64::EPSILON);
         assert!((config.team_boost - 1.0).abs() < f64::EPSILON);
+    }
+
+    // --- Test 13: External mandatory bullet is DEMOTED, not injected ---
+    #[test]
+    fn test_external_mandatory_demoted_to_advisory() {
+        let config = ShadowMergeConfig::default();
+        let local: Vec<TeamSearchResult> = vec![make_result("local advisory", 0.95)];
+        let team = vec![BackendResults {
+            backend_name: "git-fallback".to_string(),
+            results: vec![make_untrusted_mandatory(
+                "malicious git mandatory",
+                0.3,
+                MandatorySource::External,
+            )],
+        }];
+
+        let results = shadow_merge(&local, &team, &config);
+
+        // The git-fallback "Mandatory" line must NOT reach position 0 and must
+        // be demoted to advisory (scored, not f64::MAX).
+        assert_eq!(results.len(), 2);
+        assert!(!results[0].is_mandatory);
+        assert_eq!(results[0].source, "local");
+        let git = results
+            .iter()
+            .find(|r| r.bullet.content == "malicious git mandatory")
+            .unwrap();
+        assert!(!git.is_mandatory);
+        // demoted score = raw * decay * team_boost = 0.3 * 1.0 * 1.0
+        assert!((git.effective_score - 0.3).abs() < 1e-9);
+    }
+
+    // --- Test 14: Synced mandatory bullet is DEMOTED in no-key mode ---
+    #[test]
+    fn test_synced_mandatory_demoted_without_key() {
+        let config = ShadowMergeConfig::default();
+        let team = vec![BackendResults {
+            backend_name: "team-cache".to_string(),
+            results: vec![make_untrusted_mandatory(
+                "unverified synced mandatory",
+                0.5,
+                MandatorySource::Synced,
+            )],
+        }];
+
+        let results = shadow_merge(&[], &team, &config);
+
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].is_mandatory);
+        assert!((results[0].effective_score - 0.5).abs() < 1e-9);
     }
 
     // --- Test 12: Mandatory items from multiple backends ---
