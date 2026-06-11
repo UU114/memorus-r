@@ -1,0 +1,8 @@
+target/
+.git/
+.ace/
+**/history.db
+**/__pycache__/
+*.whl
+deploy/
+docs/

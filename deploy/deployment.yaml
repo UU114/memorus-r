@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lurus-memorus-r
+  namespace: lurus-system
+  labels:
+    app: lurus-memorus-r
+spec:
+  replicas: 1
+  # SQLite on a ReadWriteOnce PVC — keep a single writer.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: lurus-memorus-r
+  template:
+    metadata:
+      labels:
+        app: lurus-memorus-r
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        fsGroup: 65534
+      containers:
+        - name: memorus-server
+          image: ghcr.io/lurustech/lurus-memorus-r:main
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            # Required: server refuses a 0.0.0.0 bind without an API key.
+            - name: MEMORUS_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lurus-memorus-r-secrets
+                  key: api_key
+            - name: RUST_LOG
+              value: "info"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /etc/memorus
+              readOnly: true
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            failureThreshold: 12
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: lurus-memorus-r-data
+        - name: config
+          configMap:
+            name: lurus-memorus-r-config
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lurus-memorus-r-data
+  namespace: lurus-system
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi

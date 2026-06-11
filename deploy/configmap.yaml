@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lurus-memorus-r-config
+  namespace: lurus-system
+data:
+  # Mounted at /etc/memorus/config.toml (see deployment.yaml).
+  # All on-disk state lives under /data (PVC).
+  config.toml: |
+    [memory.vector_store]
+    provider = "sqlite"
+    path = "/data/memories.db"
+    collection_name = "memories"
+
+    [memory.history]
+    enabled = true
+    db_path = "/data/history.db"
+
+    [ace]
+    enabled = true
+
+    [ace.reflector]
+    # Offline rule-based distillation; "hybrid"/"llm" require [memory.llm].
+    mode = "rules"
+
+    [ace.retrieval]
+    token_budget = 4096
