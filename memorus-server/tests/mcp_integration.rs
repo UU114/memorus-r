@@ -13,10 +13,15 @@ use serde_json::{json, Value};
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Create a fresh MCP Server backed by an in-memory AsyncMemory instance.
+/// Create a fresh MCP Server backed by an in-memory AsyncMemory instance,
+/// with the initialize handshake already completed so tool calls are accepted.
 async fn make_server() -> McpServer {
     let memory = AsyncMemory::default_async().await.expect("default memory");
-    McpServer::from_memory(Arc::new(memory))
+    let mut server = McpServer::from_memory(Arc::new(memory));
+    server
+        .handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .await;
+    server
 }
 
 /// Send a JSON-RPC request and return the parsed response.

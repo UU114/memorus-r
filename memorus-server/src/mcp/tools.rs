@@ -685,9 +685,41 @@ fn resolve_import_source(
             Err("import_memories requires either 'data' (inline) or 'filepath'".to_string())
         }
         (Some(d), None) => Ok(d.to_string()),
-        (None, Some(path)) => std::fs::read_to_string(path)
-            .map_err(|e| format!("failed to read import file '{path}': {e}")),
+        (None, Some(path)) => {
+            // Confine the read to the allowed file root so an MCP client cannot
+            // read arbitrary files via path traversal / symlinks (R-SERVER-3).
+            let confined = confine_import_path(path)?;
+            std::fs::read_to_string(&confined)
+                .map_err(|e| format!("failed to read import file '{path}': {e}"))
+        }
     }
+}
+
+/// Base directory that import file paths are confined to. Defaults to
+/// `MEMORUS_MCP_FILE_ROOT`, then `MEMORUS_DATA_DIR`, then the user's home.
+fn import_file_root() -> String {
+    std::env::var("MEMORUS_MCP_FILE_ROOT")
+        .or_else(|_| std::env::var("MEMORUS_DATA_DIR"))
+        .or_else(|_| std::env::var("HOME"))
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string())
+}
+
+/// Resolve `path` and verify it stays within [`import_file_root`].
+/// `canonicalize` resolves symlinks, so a symlinked escape is also rejected.
+fn confine_import_path(path: &str) -> Result<std::path::PathBuf, String> {
+    let root = import_file_root();
+    let base = std::fs::canonicalize(&root)
+        .map_err(|e| format!("invalid import file root '{root}': {e}"))?;
+    let target = std::fs::canonicalize(path)
+        .map_err(|e| format!("failed to resolve import file '{path}': {e}"))?;
+    if !target.starts_with(&base) {
+        return Err(format!(
+            "filepath '{path}' escapes the allowed root {}; set MEMORUS_MCP_FILE_ROOT to widen access",
+            base.display()
+        ));
+    }
+    Ok(target)
 }
 
 // ---------------------------------------------------------------------------

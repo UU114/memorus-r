@@ -41,8 +41,12 @@ impl TestHarness {
         };
         let rest_app = create_router(state);
 
-        // MCP Server — uses its own memory instance for isolation
-        let mcp_server = McpServer::from_memory(memory_arc);
+        // MCP Server — uses its own memory instance for isolation.
+        // Complete the initialize handshake so tool calls are accepted.
+        let mut mcp_server = McpServer::from_memory(memory_arc);
+        mcp_server
+            .handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .await;
 
         Self {
             rest_app,
@@ -66,7 +70,10 @@ impl TestHarness {
             cors_origins: None,
         };
         let rest_app = create_router(state);
-        let mcp_server = McpServer::from_memory(memory_arc);
+        let mut mcp_server = McpServer::from_memory(memory_arc);
+        mcp_server
+            .handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+            .await;
 
         Self {
             rest_app,

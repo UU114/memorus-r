@@ -32,6 +32,10 @@ fn sqlite_config(db_path: &str) -> MemorusConfig {
 
 /// Drive an MCP tool and return the parsed JSON result.
 async fn mcp_call(server: &mut McpServer, name: &str, args: Value) -> Value {
+    // Ensure the initialize handshake is complete (idempotent) before tool use.
+    server
+        .handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        .await;
     let msg = json!({
         "jsonrpc": "2.0",
         "id": 1,

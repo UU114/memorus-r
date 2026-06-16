@@ -136,6 +136,14 @@ impl McpServer {
                 self.handle_initialized_notification();
                 return None; // notification: no response
             }
+            // Tools must not be reachable until the client has completed the
+            // initialize handshake (R-SERVER-9).
+            "tools/list" if !self.initialized => {
+                Err((INVALID_REQUEST, "Server not initialized".to_string()))
+            }
+            "tools/call" if !self.initialized => {
+                Err((INVALID_REQUEST, "Server not initialized".to_string()))
+            }
             "tools/list" => self.handle_tools_list(),
             "tools/call" => self.handle_tools_call(&params).await,
             "shutdown" => {
@@ -332,6 +340,7 @@ mod tests {
     #[tokio::test]
     async fn test_tools_list() {
         let mut server = make_test_server().await;
+        server.initialized = true; // tools require the initialize handshake
         let resp = server
             .handle_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
             .await;
@@ -349,8 +358,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_tools_rejected_before_initialize() {
+        // R-SERVER-9: tools/list and tools/call must be refused until the
+        // client has completed the initialize handshake.
+        let mut server = make_test_server().await;
+        assert!(!server.initialized);
+
+        let list = server
+            .handle_message(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .await
+            .unwrap();
+        assert_eq!(list["error"]["code"], INVALID_REQUEST);
+
+        let call = server
+            .handle_message(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_memory","arguments":{"query":"x"}}}"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(call["error"]["code"], INVALID_REQUEST);
+    }
+
+    #[tokio::test]
     async fn test_tools_call_search() {
         let mut server = make_test_server().await;
+        server.initialized = true; // tools require the initialize handshake
         let msg = json!({
             "jsonrpc": "2.0",
             "id": 3,
@@ -391,6 +423,7 @@ mod tests {
     #[tokio::test]
     async fn test_tools_call_error_is_error() {
         let mut server = make_test_server().await;
+        server.initialized = true; // tools require the initialize handshake
         let msg = json!({
             "jsonrpc": "2.0",
             "id": 5,
