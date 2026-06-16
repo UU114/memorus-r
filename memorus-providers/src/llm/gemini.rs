@@ -370,21 +370,29 @@ impl GeminiLlmProvider {
     }
 
     /// Build the full URL for a generateContent request.
+    ///
+    /// The API key is sent via the `x-goog-api-key` header (see
+    /// [`Self::api_key`]), NOT as a `?key=` query parameter, so it cannot leak
+    /// into proxy/middlebox access logs or request tracing (CWE-598).
     fn build_url(&self, streaming: bool) -> String {
-        let api_key = self.config.api_key.as_deref().unwrap_or("");
         let action = if streaming {
             "streamGenerateContent"
         } else {
             "generateContent"
         };
         let mut url = format!(
-            "{}/v1beta/models/{}:{}?key={}",
-            self.base_url, self.config.model, action, api_key
+            "{}/v1beta/models/{}:{}",
+            self.base_url, self.config.model, action
         );
         if streaming {
-            url.push_str("&alt=sse");
+            url.push_str("?alt=sse");
         }
         url
+    }
+
+    /// The configured API key, sent via the `x-goog-api-key` request header.
+    fn api_key(&self) -> &str {
+        self.config.api_key.as_deref().unwrap_or("")
     }
 
     // ------------------------------------------------------------------
@@ -511,6 +519,7 @@ impl GeminiLlmProvider {
             .client
             .post(&url)
             .header("content-type", "application/json")
+            .header("x-goog-api-key", self.api_key())
             .json(&body)
             .send()
             .await
@@ -641,6 +650,7 @@ impl LlmProvider for GeminiLlmProvider {
             .client
             .post(&url)
             .header("content-type", "application/json")
+            .header("x-goog-api-key", self.api_key())
             .json(&body)
             .send()
             .await
@@ -713,6 +723,7 @@ impl LlmProvider for GeminiLlmProvider {
             .client
             .post(&url)
             .header("content-type", "application/json")
+            .header("x-goog-api-key", self.api_key())
             .json(&body)
             .send()
             .await
@@ -1301,10 +1312,13 @@ mod tests {
         };
         let provider = GeminiLlmProvider::new(&config).unwrap();
         let url = provider.build_url(false);
+        // Key must NOT be in the URL (it goes in the x-goog-api-key header).
         assert_eq!(
             url,
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=AIza-test"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
         );
+        assert!(!url.contains("key="), "API key must not leak into the URL");
+        assert_eq!(provider.api_key(), "AIza-test");
     }
 
     #[test]
@@ -1319,8 +1333,9 @@ mod tests {
         let url = provider.build_url(true);
         assert_eq!(
             url,
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?key=AIza-test&alt=sse"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:streamGenerateContent?alt=sse"
         );
+        assert!(!url.contains("key="), "API key must not leak into the URL");
     }
 
     #[test]
