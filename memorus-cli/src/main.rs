@@ -4,6 +4,7 @@
 
 mod commands;
 mod config;
+mod memory_factory;
 mod output;
 
 use std::path::PathBuf;

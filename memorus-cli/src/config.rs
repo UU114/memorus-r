@@ -21,6 +21,28 @@ const HOME_CONFIG_FILE: &str = "config.toml";
 /// 3. `~/.memorus-r/config.toml` (user home)
 /// 4. Default configuration
 pub fn load_config(cli: &Cli) -> anyhow::Result<MemorusConfig> {
+    let mut config = load_base_config(cli)?;
+
+    // Honour the global `--db` flag: it overrides the configured vector-store
+    // path so users can point any command at an explicit database file. The
+    // flag implies an on-disk sqlite store, so we also normalise the provider
+    // when it would otherwise be transient (mock / unset).
+    if let Some(ref db) = cli.db {
+        let db_str = db.to_string_lossy().to_string();
+        if config.memory.vector_store.provider == "mock"
+            || config.memory.vector_store.provider.is_empty()
+        {
+            config.memory.vector_store.provider = "sqlite".to_string();
+        }
+        config.memory.vector_store.path = Some(db_str);
+    }
+
+    Ok(config)
+}
+
+/// Load the base configuration via the file fallback chain (without applying
+/// CLI overrides such as `--db`).
+fn load_base_config(cli: &Cli) -> anyhow::Result<MemorusConfig> {
     // 1. Explicit --config flag
     if let Some(ref path) = cli.config {
         return MemorusConfig::from_file(path).map_err(|e| anyhow::anyhow!("{e}"));

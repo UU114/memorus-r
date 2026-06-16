@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use clap::Args;
 
+use crate::memory_factory::build_memory_from_config;
 use crate::output;
+use memorus_core::config::MemorusConfig;
 use memorus_core::import_export::{ExportFilter, ExportFormat};
 
 /// Arguments for the `export` subcommand.
@@ -36,7 +38,7 @@ fn parse_format(s: &str) -> anyhow::Result<ExportFormat> {
 }
 
 /// Run the export command.
-pub async fn run(args: &ExportArgs) -> anyhow::Result<()> {
+pub async fn run(config: &MemorusConfig, args: &ExportArgs) -> anyhow::Result<()> {
     let format = parse_format(&args.format)?;
 
     let filter = ExportFilter {
@@ -47,8 +49,15 @@ pub async fn run(args: &ExportArgs) -> anyhow::Result<()> {
         section: None,
     };
 
-    // TODO: load bullets from actual storage backend
-    let bullets: Vec<memorus_core::models::BulletMetadata> = Vec::new();
+    // Load the live bullet set from the configured store (export_to_writer
+    // applies `filter` itself).
+    let memory = build_memory_from_config(config.clone())
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to open memory store: {e}"))?;
+    let bullets: Vec<memorus_core::models::BulletMetadata> = memory
+        .get_all(None, None, None, None)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let count = if let Some(ref path) = args.output {
         let file = File::create(path)?;

@@ -25,27 +25,27 @@ use crate::TeamCommand;
 use memorus_core::config::MemorusConfig;
 
 /// Route a parsed CLI command to its handler.
-pub async fn dispatch(cmd: &Commands, _config: &MemorusConfig) -> anyhow::Result<()> {
+pub async fn dispatch(cmd: &Commands, config: &MemorusConfig) -> anyhow::Result<()> {
     match cmd {
-        Commands::Status => status::run().await,
+        Commands::Status => status::run(config).await,
         Commands::Search {
             query,
             limit,
             threshold,
             tags,
-        } => search::run(query, *limit, *threshold, tags.as_deref()).await,
+        } => search::run(config, query, *limit, *threshold, tags.as_deref()).await,
         Commands::Learn {
             content,
             tags,
             user_id,
-        } => learn::run(content, tags.as_deref(), user_id.as_deref()).await,
+        } => learn::run(config, content, tags.as_deref(), user_id.as_deref()).await,
         Commands::List {
             limit,
             offset,
             sort,
-        } => list::run(*limit, *offset, sort).await,
-        Commands::Forget { id, force } => forget::run(id, *force).await,
-        Commands::Sweep => sweep::run().await,
+        } => list::run(config, *limit, *offset, sort).await,
+        Commands::Forget { id, force } => forget::run(config, id, *force).await,
+        Commands::Sweep => sweep::run(config).await,
         Commands::Conflicts { r#type, json } => {
             conflicts::run(r#type.as_deref(), *json).await
         }
@@ -68,8 +68,8 @@ pub async fn dispatch(cmd: &Commands, _config: &MemorusConfig) -> anyhow::Result
             .await
         }
         Commands::Completions { shell } => completions::run(*shell),
-        Commands::Export(args) => export::run(args).await,
-        Commands::Import(args) => import_cmd::run(args).await,
+        Commands::Export(args) => export::run(config, args).await,
+        Commands::Import(args) => import_cmd::run(config, args).await,
         #[cfg(feature = "team")]
         Commands::Team { command } => match command {
             TeamCommand::Status { json } => team::run_status(*json).await,
