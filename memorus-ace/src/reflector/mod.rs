@@ -177,6 +177,30 @@ impl Reflector {
         // Stage 4 — distill into bullets
         self.distiller.distill(sanitized)
     }
+
+    /// Sanitize already-distilled bullets through the privacy engine.
+    ///
+    /// The synchronous rules pipeline sanitizes at Stage 3 (pre-distill), but
+    /// LLM/Hybrid-produced bullets are distilled by the model and never pass
+    /// through Stage 3. This applies the same PII redaction to their content,
+    /// code, and distilled rule so LLM output cannot leak secrets to the store
+    /// (R-ACE-1-1). Redaction of already-clean text is a no-op, so it is safe
+    /// to re-run on merged (rules + LLM) sets.
+    pub fn sanitize_bullets(&self, bullets: Vec<CandidateBullet>) -> Vec<CandidateBullet> {
+        bullets
+            .into_iter()
+            .map(|mut b| {
+                b.content = self.privacy.sanitize(&b.content).clean;
+                if let Some(code) = b.code_content.as_ref() {
+                    b.code_content = Some(self.privacy.sanitize(code).clean);
+                }
+                if let Some(rule) = b.distilled_rule.as_ref() {
+                    b.distilled_rule = Some(self.privacy.sanitize(rule).clean);
+                }
+                b
+            })
+            .collect()
+    }
 }
 
 impl Default for Reflector {
@@ -238,7 +262,9 @@ impl AsyncReflector {
                     event.user_message, event.assistant_response
                 );
                 match llm::llm_reflect(&raw_input, llm.as_ref(), &self.config).await {
-                    Ok(bullets) => bullets,
+                    // LLM bullets bypass the Stage-3 sanitizer, so redact them
+                    // here before they can reach the store (R-ACE-1-1).
+                    Ok(bullets) => self.rules_reflector.sanitize_bullets(bullets),
                     Err(e) => {
                         tracing::warn!("AsyncReflector: LLM call failed, falling back to rules: {e}");
                         self.rules_reflector.reflect(event, history)
@@ -251,14 +277,17 @@ impl AsyncReflector {
                     tracing::warn!("AsyncReflector: Hybrid mode requested but no provider set, falling back to rules");
                     return self.rules_reflector.reflect(event, history);
                 };
-                hybrid::hybrid_reflect(
+                let merged = hybrid::hybrid_reflect(
                     event,
                     history,
                     &self.rules_reflector,
                     llm.as_ref(),
                     &self.config,
                 )
-                .await
+                .await;
+                // The LLM-augmented bullets in the merged set skip Stage 3;
+                // re-sanitize the whole set (idempotent on the rules bullets).
+                self.rules_reflector.sanitize_bullets(merged)
             }
         }
     }
@@ -735,6 +764,28 @@ mod tests {
         let bullets = ar.reflect(&event, &[]).await;
         assert!(!bullets.is_empty(), "LLM mode should return bullets");
         assert_eq!(bullets[0].content, "When build fails, check dependency versions");
+    }
+
+    // 19b. LLM-produced bullet content must be sanitized before return (R-ACE-1-1).
+    #[tokio::test]
+    async fn test_async_llm_mode_sanitizes_secrets() {
+        let config = ReflectorConfig {
+            mode: ReflectorMode::Llm,
+            ..ReflectorConfig::default()
+        };
+        // The LLM returns a bullet whose content embeds an API key.
+        let llm: Arc<dyn LlmProvider> = Arc::new(MockLlm::with_response(
+            r#"[{"content":"Set the key to sk-abc123def456ghi789jkl012mno345pqr678","category":"method","tags":[],"confidence":0.9}]"#,
+        ));
+        let ar = AsyncReflector::new(config, Some(llm));
+        let event = make_event("how to auth", "use the api key", vec![]);
+        let bullets = ar.reflect(&event, &[]).await;
+        assert!(!bullets.is_empty(), "LLM mode should return bullets");
+        assert!(
+            !bullets[0].content.contains("sk-abc123"),
+            "raw secret leaked from LLM bullet: {}",
+            bullets[0].content
+        );
     }
 
     // 20. LLM mode with no provider falls back to rules
