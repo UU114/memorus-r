@@ -127,6 +127,7 @@ mod tests {
         vec![
             ConflictInfo {
                 candidate_content: "alpha".into(),
+                candidate_id: Some(Uuid::new_v4()),
                 existing_id: Uuid::new_v4(),
                 existing_content: "beta".into(),
                 similarity: 0.7,
@@ -135,6 +136,7 @@ mod tests {
             },
             ConflictInfo {
                 candidate_content: "gamma".into(),
+                candidate_id: Some(Uuid::new_v4()),
                 existing_id: Uuid::new_v4(),
                 existing_content: "delta".into(),
                 similarity: 0.6,

@@ -361,6 +361,7 @@ impl Curator {
                     if conflict::detect_anchor_mismatch(&slice[i], &slice[j]) {
                         result.conflicts.push(conflict::ConflictInfo {
                             candidate_content: slice[i].content.clone(),
+                            candidate_id: Some(slice[i].id),
                             existing_id: slice[j].id,
                             existing_content: slice[j].content.clone(),
                             similarity: sim,

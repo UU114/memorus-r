@@ -96,6 +96,10 @@ impl ConflictType {
 pub struct ConflictInfo {
     /// Content of the candidate bullet.
     pub candidate_content: String,
+    /// UUID of the candidate ("a") bullet, when known. `None` for live-ingest
+    /// candidates that have not yet been persisted (no UUID assigned). A
+    /// destructive auto-supersede MUST NOT run when this is `None`.
+    pub candidate_id: Option<Uuid>,
     /// UUID of the conflicting existing bullet.
     pub existing_id: Uuid,
     /// Content of the existing bullet.
@@ -151,6 +155,7 @@ where
             );
             conflicts.push(ConflictInfo {
                 candidate_content: candidate.content.clone(),
+                candidate_id: None, // live candidate not yet persisted
                 existing_id: bullet.id,
                 existing_content: bullet.content.clone(),
                 similarity: sim,
@@ -167,6 +172,7 @@ where
             );
             conflicts.push(ConflictInfo {
                 candidate_content: candidate.content.clone(),
+                candidate_id: None, // live candidate not yet persisted
                 existing_id: bullet.id,
                 existing_content: bullet.content.clone(),
                 similarity: sim,
@@ -197,6 +203,7 @@ pub fn detect_bullet_conflicts(
     if detect_anchor_mismatch(a, b) {
         conflicts.push(ConflictInfo {
             candidate_content: a.content.clone(),
+            candidate_id: Some(a.id),
             existing_id: b.id,
             existing_content: b.content.clone(),
             similarity,
@@ -214,6 +221,7 @@ pub fn detect_bullet_conflicts(
     if (neg_a > 0) != (neg_b > 0) {
         conflicts.push(ConflictInfo {
             candidate_content: a.content.clone(),
+            candidate_id: Some(a.id),
             existing_id: b.id,
             existing_content: b.content.clone(),
             similarity,
@@ -228,6 +236,7 @@ pub fn detect_bullet_conflicts(
     if let Some((word_a, word_b)) = find_antonym_pair(&a_lower, &b_lower) {
         conflicts.push(ConflictInfo {
             candidate_content: a.content.clone(),
+            candidate_id: Some(a.id),
             existing_id: b.id,
             existing_content: b.content.clone(),
             similarity,

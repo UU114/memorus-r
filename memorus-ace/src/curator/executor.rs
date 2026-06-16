@@ -158,7 +158,11 @@ impl<'a, A: MemoryAdapter> ConsolidateExecutor<'a, A> {
         let review_min = self.config.conflict.review_queue_min_confidence;
         for conflict in &result.conflicts {
             let confidence = conflict_confidence(conflict);
-            if confidence >= auto_min {
+            // Only auto-supersede when BOTH sides are identified. A `None`
+            // candidate_id (e.g. a live-ingest candidate not yet persisted)
+            // means we cannot safely pick a survivor, so we never take the
+            // destructive action and defer to review instead.
+            if confidence >= auto_min && conflict.candidate_id.is_some() {
                 match self.auto_supersede_conflict(conflict, confidence) {
                     Ok(true) => report.auto_supersede += 1,
                     Ok(false) => {}
@@ -250,20 +254,27 @@ impl<'a, A: MemoryAdapter> ConsolidateExecutor<'a, A> {
         conflict: &super::conflict::ConflictInfo,
         confidence: f64,
     ) -> Result<bool, Box<dyn std::error::Error>> {
-        // For corpus-scan conflicts we only reliably have `existing_id`
-        // (the "b" side). The "a" side is the seed bullet; detect_bullet_conflicts
-        // puts the seed's content into candidate_content. We match by content to
-        // recover the seed id. If the seed id can't be recovered we degrade to
-        // mark_conflict_with.
+        // Both sides must be resolvable so the survivor is chosen on merit
+        // rather than by which bullet happened to be the "b" side. The dispatch
+        // layer already gates on candidate_id.is_some(); re-check defensively.
+        let candidate_id = match conflict.candidate_id {
+            Some(id) => id,
+            None => return Ok(false),
+        };
+        let a = match self.adapter.get_bullet(&candidate_id) {
+            Some(a) => a,
+            None => return Ok(false),
+        };
         let b = match self.adapter.get_bullet(&conflict.existing_id) {
             Some(b) => b,
             None => return Ok(false),
         };
-        // Without an explicit seed id on ConflictInfo we cannot resolve the a side
-        // here; fall back to marking conflict on b only.
+
+        // Delete ONLY the loser; the more authoritative bullet always survives.
+        let loser_id = pick_conflict_loser(&a, &b, &conflict.conflict_type);
         let now = Utc::now();
         self.adapter.update_metadata(
-            &b.id,
+            &loser_id,
             MetadataPatch {
                 conflict_resolution: Some(ConflictResolutionInfo {
                     conflict_type: conflict.conflict_type.clone(),
@@ -275,7 +286,7 @@ impl<'a, A: MemoryAdapter> ConsolidateExecutor<'a, A> {
                 ..Default::default()
             },
         );
-        self.adapter.mark_deleted(&b.id, now);
+        self.adapter.mark_deleted(&loser_id, now);
         Ok(true)
     }
 
@@ -297,7 +308,7 @@ impl<'a, A: MemoryAdapter> ConsolidateExecutor<'a, A> {
         }
 
         let row = serde_json::json!({
-            "a_id": null,
+            "a_id": conflict.candidate_id.map(|u| u.to_string()),
             "b_id": conflict.existing_id.to_string(),
             "a_content": conflict.candidate_content,
             "b_content": conflict.existing_content,
@@ -339,18 +350,39 @@ impl<'a, A: MemoryAdapter> ConsolidateExecutor<'a, A> {
     }
 
     fn mark_conflict_with(&self, conflict: &super::conflict::ConflictInfo) {
-        // We only have existing_id reliably; mark it as conflict with itself's
-        // peer where possible.
         let now = Utc::now();
-        if self.adapter.get_bullet(&conflict.existing_id).is_some() {
-            self.adapter.update_metadata(
-                &conflict.existing_id,
-                MetadataPatch {
-                    conflict_with: Some(vec![conflict.existing_id]),
-                    updated_at: Some(now),
-                    ..Default::default()
-                },
-            );
+        let b_id = conflict.existing_id;
+        match conflict.candidate_id {
+            Some(a_id) => {
+                // Mark each side as conflicting with the OTHER (never itself).
+                if self.adapter.get_bullet(&a_id).is_some() {
+                    self.adapter.update_metadata(
+                        &a_id,
+                        MetadataPatch {
+                            conflict_with: Some(vec![b_id]),
+                            updated_at: Some(now),
+                            ..Default::default()
+                        },
+                    );
+                }
+                if self.adapter.get_bullet(&b_id).is_some() {
+                    self.adapter.update_metadata(
+                        &b_id,
+                        MetadataPatch {
+                            conflict_with: Some(vec![a_id]),
+                            updated_at: Some(now),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            None => {
+                // a-side unknown: do not emit a self-referential patch.
+                warn!(
+                    "mark_conflict_with: candidate_id absent for existing {b_id}; \
+                     skipping conflict_with patch"
+                );
+            }
         }
     }
 }
@@ -373,6 +405,33 @@ fn pick_winner_idx(records: &[BulletMetadata]) -> usize {
         }
     }
     best_idx
+}
+
+/// Pick the bullet to delete (the "loser") in a two-way conflict. The survivor
+/// is the more authoritative bullet, chosen on merit so the outcome never
+/// depends on which side happened to be `existing_id`.
+///
+/// Policy:
+/// * Anchor-mismatch: the `Stale` side loses to the `Verified` side.
+/// * Otherwise (and for ambiguous anchor states): the bullet with the higher
+///   `recall_count` survives, ties broken by the more recent `created_at`
+///   (mirrors [`pick_winner_idx`]); the other is the loser.
+fn pick_conflict_loser(
+    a: &BulletMetadata,
+    b: &BulletMetadata,
+    conflict_type: &ConflictType,
+) -> Uuid {
+    use memorus_core::models::VerifiedStatus;
+    if matches!(conflict_type, ConflictType::AnchorMismatch) {
+        match (a.verified_status, b.verified_status) {
+            (Some(VerifiedStatus::Stale), Some(VerifiedStatus::Verified)) => return a.id,
+            (Some(VerifiedStatus::Verified), Some(VerifiedStatus::Stale)) => return b.id,
+            _ => {}
+        }
+    }
+    // a survives iff it strictly out-ranks b on (recall_count, created_at).
+    let a_wins = (a.recall_count, a.created_at) > (b.recall_count, b.created_at);
+    if a_wins { b.id } else { a.id }
 }
 
 /// Derive a [0,1] confidence for a detected conflict.
@@ -571,9 +630,10 @@ mod tests {
 
     // -- conflict triage ----------------------------------------------------
 
-    fn mk_conflict(sim: f64, b: &BulletMetadata) -> ConflictInfo {
+    fn mk_conflict(sim: f64, a: &BulletMetadata, b: &BulletMetadata) -> ConflictInfo {
         ConflictInfo {
-            candidate_content: "a content".into(),
+            candidate_content: a.content.clone(),
+            candidate_id: Some(a.id),
             existing_id: b.id,
             existing_content: b.content.clone(),
             similarity: sim,
@@ -583,15 +643,20 @@ mod tests {
     }
 
     #[test]
-    fn test_auto_supersede_on_high_confidence() {
+    fn test_auto_supersede_deletes_loser_not_survivor() {
+        // a is weaker (recall 0) than b (recall 2): auto-supersede must delete
+        // the weaker bullet and keep the stronger one — never delete blindly.
         let store = FakeStore::new();
+        let a = mk("aaa", 0, 0);
         let b = mk("bbb", 2, 0);
+        let a_id = a.id;
         let b_id = b.id;
+        store.add(a.clone());
         store.add(b.clone());
 
         let cfg = ConsolidateConfig::default();
         let result = ConsolidateResult {
-            conflicts: vec![mk_conflict(0.9, &b)],
+            conflicts: vec![mk_conflict(0.9, &a, &b)],
             ..Default::default()
         };
         let exec = ConsolidateExecutor::new(&store, &cfg);
@@ -603,7 +668,30 @@ mod tests {
             .iter()
             .map(|(id, _)| *id)
             .collect();
-        assert!(deleted_ids.contains(&b_id));
+        assert!(deleted_ids.contains(&a_id), "weaker bullet (a) should be deleted");
+        assert!(!deleted_ids.contains(&b_id), "stronger bullet (b) must survive");
+    }
+
+    #[test]
+    fn test_no_auto_supersede_when_candidate_id_absent() {
+        // A live-ingest candidate (candidate_id=None) must never trigger a
+        // destructive supersede even at high confidence; it defers to review.
+        let tmp = tempfile::tempdir().unwrap();
+        let q_path = tmp.path().join("q.jsonl");
+        let store = FakeStore::new();
+        let b = mk("bbb", 2, 0);
+        store.add(b.clone());
+
+        let mut cfg = ConsolidateConfig::default();
+        cfg.review_queue_path = q_path.to_string_lossy().to_string();
+
+        let mut c = mk_conflict(0.9, &b, &b);
+        c.candidate_id = None; // unknown a-side
+        let result = ConsolidateResult { conflicts: vec![c], ..Default::default() };
+        let exec = ConsolidateExecutor::new(&store, &cfg);
+        let report = exec.execute(&result);
+        assert_eq!(report.auto_supersede, 0, "must not auto-supersede without candidate_id");
+        assert!(store.deletes.borrow().is_empty(), "nothing should be deleted");
     }
 
     #[test]
@@ -613,6 +701,8 @@ mod tests {
         let q_path = tmp.path().join("q.jsonl");
 
         let store = FakeStore::new();
+        let a = mk("a-content", 0, 0);
+        let a_id = a.id;
         let b = mk("b-content", 0, 0);
         store.add(b.clone());
 
@@ -621,7 +711,7 @@ mod tests {
 
         // sim 0.6 with Negation weight 1.0 -> confidence 0.6: review queue
         let result = ConsolidateResult {
-            conflicts: vec![mk_conflict(0.6, &b)],
+            conflicts: vec![mk_conflict(0.6, &a, &b)],
             ..Default::default()
         };
         let exec = ConsolidateExecutor::new(&store, &cfg);
@@ -629,6 +719,8 @@ mod tests {
         assert_eq!(report.queued_for_review, 1);
         let content = std::fs::read_to_string(&q_path)?;
         assert!(content.contains("\"b_id\""));
+        // a_id must now be the real candidate UUID, not null (R-ACE-2-8).
+        assert!(content.contains(&a_id.to_string()));
         assert!(content.contains("memorus review"));
         assert!(content.contains("\"confidence\":0.6"));
         Ok(())
@@ -641,17 +733,20 @@ mod tests {
         let b_id = b.id;
         store.add(b.clone());
 
+        let a = mk("a", 0, 0);
+        let a_id = a.id;
         let cfg = ConsolidateConfig::default();
         let result = ConsolidateResult {
-            conflicts: vec![mk_conflict(0.2, &b)],
+            conflicts: vec![mk_conflict(0.2, &a, &b)],
             ..Default::default()
         };
         let exec = ConsolidateExecutor::new(&store, &cfg);
         let report = exec.execute(&result);
         assert_eq!(report.marked_conflict, 1);
         let updates = store.updates.borrow();
+        // b must be marked as conflicting with a (the OTHER side), never itself.
         assert!(updates.iter().any(|(id, p)| *id == b_id
-            && p.conflict_with.is_some()));
+            && p.conflict_with.as_deref() == Some(&[a_id][..])));
     }
 
     // -- log format ---------------------------------------------------------
@@ -686,7 +781,7 @@ mod tests {
     #[test]
     fn test_conflict_confidence_weight() {
         let b = mk("b", 0, 0);
-        let mut c = mk_conflict(0.8, &b);
+        let mut c = mk_conflict(0.8, &b, &b);
         c.conflict_type = ConflictType::Negation;
         let w_neg = conflict_confidence(&c);
         c.conflict_type = ConflictType::Contradiction;
