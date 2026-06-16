@@ -182,9 +182,9 @@ impl Generator {
                     &search_config.scope,
                     search_config.semantic_overrides.as_ref(),
                 );
-                // Apply derivability penalty
+                // Apply derivability penalty, keeping the result within [0,1].
                 let deriv = derivability::compute_derivability(&bullet.content);
-                let adjusted_score = final_score * deriv.weight_modifier;
+                let adjusted_score = (final_score * deriv.weight_modifier).clamp(0.0, 1.0);
 
                 ScoredBullet {
                     verification_hints: verification::generate_hints(&bullet.content),
@@ -356,7 +356,9 @@ impl Generator {
         let decay_weight = bullet.decay_weight;
 
         // Recency boost: 1.0 + recency_factor * max(0, 1.0 - age_days / recency_window)
-        let age_days = (Utc::now() - bullet.created_at).num_seconds() as f64 / 86400.0;
+        // Guard against future-dated bullets (clock skew) producing negative age,
+        // which would inflate the recency boost past its valid range.
+        let age_days = (Utc::now() - bullet.created_at).num_seconds().max(0) as f64 / 86400.0;
         let recency_boost = 1.0
             + self.config.recency_factor
                 * (1.0 - age_days / self.config.recency_window).max(0.0);
@@ -1020,9 +1022,10 @@ mod tests {
         let max_kw = (gen_config.l1_bonus + gen_config.l2_bonus + gen_config.l3_bonus).max(1.0);
         let norm_keyword = (raw_keyword / max_kw).min(1.0);
 
-        // Degraded: keyword gets full weight (1.0)
+        // Degraded: keyword gets full weight (1.0). Clamp to [0,1] to match the
+        // score-normalization invariant now enforced on final_score.
         let expected =
-            norm_keyword * 1.0 * breakdown.decay_weight * breakdown.recency_boost;
+            (norm_keyword * 1.0 * breakdown.decay_weight * breakdown.recency_boost).min(1.0);
         assert!(
             (results[0].final_score - expected).abs() < 1e-6,
             "degraded mode should use keyword_weight=1.0, expected {expected}, got {}",
@@ -1176,11 +1179,18 @@ mod tests {
     fn test_search_scope_boost_affects_score() {
         let generator = Generator::new(GeneratorConfig::default());
 
+        // Keep both base scores well below saturation so the scope boost is
+        // observable. final_score is now clamped to [0,1]; if the keyword base
+        // already saturates (==1.0), the *1.5 scope multiplier would clamp back
+        // to 1.0 and a stable sort would hide the ranking effect. A reduced
+        // decay_weight leaves headroom for the boost to differentiate.
         let mut global_bullet = make_bullet("cargo build best practices");
         global_bullet.scope = Scope::Global;
+        global_bullet.decay_weight = 0.3;
 
         let mut project_bullet = make_bullet("cargo build best practices");
         project_bullet.scope = Scope::Project("my-project".to_string());
+        project_bullet.decay_weight = 0.3;
 
         let bullets = vec![global_bullet, project_bullet];
 

@@ -61,7 +61,9 @@ pub fn calculate_final_score(
     let blended =
         norm_keyword * kw_weight + scores.semantic_score.max(0.0) * sem_weight;
 
-    blended * scores.decay_weight * scores.recency_boost * scores.scope_boost
+    // recency_boost/scope_boost are >1.0 multipliers; clamp to [0,1] so the
+    // final score honors the documented score-normalization invariant.
+    (blended * scores.decay_weight * scores.recency_boost * scores.scope_boost).clamp(0.0, 1.0)
 }
 
 // ---------------------------------------------------------------------------

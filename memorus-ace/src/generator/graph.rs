@@ -153,7 +153,9 @@ pub fn apply_graph_scores(
     for sb in out.iter_mut() {
         let id = sb.bullet.id.to_string();
         if let Some(boost) = boosts.get(id.as_str()) {
-            sb.final_score += boost;
+            // Keep the score within the documented [0,1] invariant after the
+            // graph-neighbour boost is added.
+            sb.final_score = (sb.final_score + boost).clamp(0.0, 1.0);
         }
     }
     out.sort_by(|a, b| {
@@ -327,7 +329,9 @@ mod tests {
         let mut bullet = BulletMetadata::default();
         bullet.content = "x".into();
         let id = bullet.id.to_string();
-        let sb = super::super::tests_helpers::make_scored(bullet, 1.0);
+        // Base 0.5 so the boosted result stays inside the clamped [0,1] range
+        // and the additive boost is observable (0.5 + 0.3*0.5 = 0.65).
+        let sb = super::super::tests_helpers::make_scored(bullet, 0.5);
 
         let neighbors = vec![GraphNeighbor {
             bullet_id: id.clone(),
@@ -335,8 +339,8 @@ mod tests {
         }];
         let out = apply_graph_scores(&[sb], &neighbors, 0.3);
         assert_eq!(out.len(), 1);
-        // 1.0 + 0.3 * 0.5 = 1.15
-        assert!((out[0].final_score - 1.15).abs() < 1e-9);
+        // 0.5 + 0.3 * 0.5 = 0.65
+        assert!((out[0].final_score - 0.65).abs() < 1e-9);
     }
 
     #[test]
