@@ -37,7 +37,7 @@
   "devDependencies": {
     "@napi-rs/cli": "^2.0.0",
     "tsd": "^0.31.0",
-    "typescript": "^5.4.0"
+    "typescript": "^6.0.2"
   },
   "scripts": {
     "build": "napi build --platform --release",
